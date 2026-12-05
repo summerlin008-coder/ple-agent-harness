@@ -1,0 +1,336 @@
+{
+  "suite_name": "Public Physical-Engineering Verification Suite",
+  "provenance": "PUBLIC_ENGINEERING_VERIFICATION_SUITE",
+  "note": "Self-contained 16-task multi-discipline benchmark authored from public engineering codes (ASCE 7, AISC 360, ACI 318, NEC, ASHRAE, ASME VIII) for controlled paired ablations when gated HuggingFace PLE dev tasks require HF_TOKEN/Docker.",
+  "tasks": [
+    {
+      "id": "struct-wind-diaphragm-shear",
+      "domain": "structural",
+      "title": "Wind Roof-Diaphragm Unit Shear, Collector Force & Fastener D/C",
+      "prompt": "A rectangular data-hall roof diaphragm (length L_x = 120 ft parallel to wind, width B_y = 80 ft normal to wind) carries factored wind line load w_u = 640 plf along the 120 ft windward/leeward eave, transferred to two end shear walls spaced L_x = 120 ft apart. Compute: (1) total factored wind shear V_total in kips, (2) maximum unit diaphragm shear v_max in plf across the 80 ft diaphragm depth, (3) maximum collector axial drag force T_drag in kips assuming a 30 ft unbraced interior shear-wall opening along the 80 ft line, and (4) select roof deck fastener shear capacity v_cap in plf (must satisfy v_max <= v_cap and D/C <= 1.0, minimizing v_cap above required demand; naive baseline capacity is 1200 plf).",
+      "given": {"L_x": 120.0, "B_y": 80.0, "w_u": 640.0, "L_opening": 30.0},
+      "required_variables": ["V_total", "v_max", "T_drag", "v_cap", "dc_ratio"],
+      "deliverables": ["output/diaphragm_calc.json"],
+      "conservation_laws": [
+        {"id": "LAW_V_TOTAL", "kind": "expression_equality", "label": "Total wind load V_total = w_u * L_x / 1000", "lhs": "V_total", "rhs": "(640.0 * 120.0) / 1000.0", "unit": "kips", "rel_tol": 0.015},
+        {"id": "LAW_UNIT_SHEAR", "kind": "expression_equality", "label": "End diaphragm shear v_max = (V_total*1000/2)/B_y", "lhs": "v_max", "rhs": "((V_total * 1000.0) / 2.0) / 80.0", "unit": "plf", "rel_tol": 0.015},
+        {"id": "LAW_COLLECTOR", "kind": "expression_equality", "label": "Collector force T_drag = v_max * L_opening / 1000", "lhs": "T_drag", "rhs": "(v_max * 30.0) / 1000.0", "unit": "kips", "rel_tol": 0.02},
+        {"id": "LAW_DC", "kind": "expression_equality", "label": "Fastener D/C ratio = v_max / v_cap", "lhs": "dc_ratio", "rhs": "v_max / v_cap", "unit": "ratio", "rel_tol": 0.015}
+      ],
+      "constraints": [
+        {"id": "C_V_TOTAL", "quantity": "V_total", "unit": "kips", "operator": "within_rel_tol", "target_value": 76.8, "tolerance": 0.015, "code_clause": "ASCE 7-22 Ch. 27"},
+        {"id": "C_V_MAX", "quantity": "v_max", "unit": "plf", "operator": "within_rel_tol", "target_value": 480.0, "tolerance": 0.015, "code_clause": "SDPWS 4.2"},
+        {"id": "C_T_DRAG", "quantity": "T_drag", "unit": "kips", "operator": "within_rel_tol", "target_value": 14.4, "tolerance": 0.02, "code_clause": "ASCE 7-22 12.10"},
+        {"id": "C_DC_MAX", "quantity": "dc_ratio", "unit": "ratio", "operator": "<=", "target_value": 1.0, "tolerance": 1e-4, "code_clause": "SDPWS 4.2.5"}
+      ],
+      "objective": {"kind": "minimize", "variable": "v_cap", "optimal": 485.0, "naive": 1200.0}
+    },
+    {
+      "id": "struct-seismic-cantilever-beam",
+      "domain": "structural",
+      "title": "Steel Cantilever Equipment Support Beam Flexure, Shear & Deflection",
+      "prompt": "An ASTM A992 (F_y = 50 ksi, E = 29000 ksi) steel cantilever beam of length L = 12 ft carries a uniform factored load w_u = 1.2 klf and a factored tip point load P_u = 8.0 kips (service tip load P_s = 5.5 kips, service uniform w_s = 0.85 klf). Compute: (1) maximum factored moment M_u in kip-in (watch ft-to-in conversion!), (2) factored base shear V_u in kips, (3) required plastic modulus Z_req = M_u / (0.9 * F_y) in in^3, and choose section properties (Z_x in in^3, I_x in in^4, unit weight_plf in plf) so phi_M_n = 0.9 * F_y * Z_x >= M_u, deflection delta_in = (w_s/12 * (L*12)^4)/(8*E*I_x) + (P_s*(L*12)^3)/(3*E*I_x) <= (L*12)/360 = 0.40 in, minimizing weight_plf (optimal ~ 44 plf, naive baseline 100 plf).",
+      "given": {"L_ft": 12.0, "F_y_ksi": 50.0, "E_ksi": 29000.0, "w_u_klf": 1.2, "P_u_kips": 8.0, "w_s_klf": 0.85, "P_s_kips": 5.5},
+      "required_variables": ["M_u", "V_u", "Z_req", "Z_x", "I_x", "delta_in", "weight_plf"],
+      "deliverables": ["output/cantilever_check.json"],
+      "conservation_laws": [
+        {"id": "LAW_MU", "kind": "expression_equality", "label": "Cantilever moment M_u = ((w_u*L^2/2) + P_u*L)*12 kip-in", "lhs": "M_u", "rhs": "((1.2 * 144.0 / 2.0) + 8.0 * 12.0) * 12.0", "unit": "kip*in", "rel_tol": 0.015},
+        {"id": "LAW_VU", "kind": "expression_equality", "label": "Base shear V_u = w_u*L + P_u", "lhs": "V_u", "rhs": "1.2 * 12.0 + 8.0", "unit": "kips", "rel_tol": 0.015},
+        {"id": "LAW_DELTA", "kind": "expression_equality", "label": "Tip deflection in inches", "lhs": "delta_in", "rhs": "((0.85/12.0)*(144.0**4))/(8.0*29000.0*I_x) + (5.5*(144.0**3))/(3.0*29000.0*I_x)", "unit": "in", "rel_tol": 0.025}
+      ],
+      "constraints": [
+        {"id": "C_MU", "quantity": "M_u", "unit": "kip*in", "operator": "within_rel_tol", "target_value": 2188.8, "tolerance": 0.015, "code_clause": "AISC 360 F2"},
+        {"id": "C_VU", "quantity": "V_u", "unit": "kips", "operator": "within_rel_tol", "target_value": 22.4, "tolerance": 0.015, "code_clause": "AISC 360 G2"},
+        {"id": "C_ZX", "quantity": "Z_x", "unit": "in^3", "operator": ">=", "target_value": 48.64, "tolerance": 0.01, "code_clause": "AISC 360 F2-1"},
+        {"id": "C_DEFL", "quantity": "delta_in", "unit": "in", "operator": "<=", "target_value": 0.4, "tolerance": 0.005, "code_clause": "IBC Table 1604.3"}
+      ],
+      "objective": {"kind": "minimize", "variable": "weight_plf", "optimal": 44.0, "naive": 100.0}
+    },
+    {
+      "id": "struct-column-baseplate-bearing",
+      "domain": "structural",
+      "title": "Column Baseplate Concrete Bearing Stress & Thickness Verification",
+      "prompt": "A W12x96 steel column (d = 12.7 in, b_f = 12.2 in) carries factored axial compression P_u = 420 kips onto a square steel baseplate of side B_in x B_in over a large concrete pedestal (f_c' = 4.0 ksi, confinement factor sqrt(A2/A1) = 2.0, phi = 0.65). Using AISC Design Guide 1: design bearing strength phi_P_p = 0.65 * 0.85 * f_c' * A_1 * 2.0. Compute: (1) required minimum plate area A1_req in in^2, (2) selected plate side B_in in inches (with A_1 = B_in^2 >= A1_req), (3) actual concrete bearing stress f_p = P_u / A_1 in ksi (must be <= phi_f_p_max = 4.42 ksi), and (4) cantilevered overhang m_in = (B_in - 0.95*d)/2 and required plate thickness t_p_in >= max(m_in, n_in) * sqrt((2*P_u)/(0.9*36*B_in^2)). Minimize B_in (optimal ~ 14.0 in, naive 24.0 in).",
+      "given": {"P_u_kips": 420.0, "fc_ksi": 4.0, "d_in": 12.7, "bf_in": 12.2, "Fy_plate_ksi": 36.0},
+      "required_variables": ["A1_req", "B_in", "f_p_ksi", "m_in", "t_p_in"],
+      "deliverables": ["output/baseplate_design.json"],
+      "conservation_laws": [
+        {"id": "LAW_FP", "kind": "expression_equality", "label": "Bearing stress f_p = P_u / B_in^2", "lhs": "f_p_ksi", "rhs": "420.0 / (B_in * B_in)", "unit": "ksi", "rel_tol": 0.02},
+        {"id": "LAW_M", "kind": "expression_equality", "label": "Cantilever m = (B_in - 0.95*12.7)/2", "lhs": "m_in", "rhs": "(B_in - 0.95 * 12.7) / 2.0", "unit": "in", "rel_tol": 0.02}
+      ],
+      "constraints": [
+        {"id": "C_A1REQ", "quantity": "A1_req", "unit": "in^2", "operator": "within_rel_tol", "target_value": 95.0226, "tolerance": 0.02, "code_clause": "ACI 318 22.8"},
+        {"id": "C_FP_MAX", "quantity": "f_p_ksi", "unit": "ksi", "operator": "<=", "target_value": 4.42, "tolerance": 0.005, "code_clause": "AISC 360 J8-2"},
+        {"id": "C_BIN_MIN", "quantity": "B_in", "unit": "in", "operator": ">=", "target_value": 13.0, "tolerance": 1e-4, "code_clause": "Geometry clearance"},
+        {"id": "C_TP_MIN", "quantity": "t_p_in", "unit": "in", "operator": ">=", "target_value": "max(0.5, m_in * sqrt((2.0*420.0)/(0.9*36.0*B_in*B_in)))", "tolerance": 0.01, "code_clause": "AISC DG1 Eq. 3.1.3"}
+      ],
+      "objective": {"kind": "minimize", "variable": "B_in", "optimal": 14.0, "naive": 24.0}
+    },
+    {
+      "id": "struct-equipment-vibration-frame",
+      "domain": "structural",
+      "title": "Rooftop Chiller Dunnage Frame Frequency Separation & Stress Check",
+      "prompt": "A simply-supported steel dunnage beam (span L = 16 ft, E = 29000 ksi, F_y = 50 ksi) supports a chiller operating at 1800 RPM (forcing frequency f_op = 30 Hz). Total uniformly distributed load including chiller weight is w_s = 1.10 klf (factored w_u = 1.45 klf). Using Rayleigh approximation f_n = 3.55 / sqrt(delta_max_in) Hz where delta_max_in = (5 * (w_s/12.0) * (L*12)^4) / (384 * E * I_x) in inches: to prevent resonance, f_n must be >= 1.5 * 30 = 45 Hz (meaning midspan static deflection delta_max_in <= 0.00622 in). Compute: (1) M_u in kip-ft, (2) delta_max_in in inches, (3) natural frequency f_n_hz = 3.55 / sqrt(delta_max_in), and select moment of inertia I_x in in^4 (minimizing I_x while f_n_hz >= 45 Hz; optimal ~ 8980 in^4, naive 18000 in^4).",
+      "given": {"L_ft": 16.0, "w_s_klf": 1.10, "w_u_klf": 1.45, "E_ksi": 29000.0, "f_op_hz": 30.0},
+      "required_variables": ["M_u", "delta_max_in", "f_n_hz", "I_x"],
+      "deliverables": ["output/dunnage_vibration.json"],
+      "conservation_laws": [
+        {"id": "LAW_MU", "kind": "expression_equality", "label": "Simply supported M_u = w_u * L^2 / 8", "lhs": "M_u", "rhs": "1.45 * 256.0 / 8.0", "unit": "kip*ft", "rel_tol": 0.015},
+        {"id": "LAW_DEFL", "kind": "expression_equality", "label": "Midspan deflection delta_max_in", "lhs": "delta_max_in", "rhs": "(5.0 * (1.10 / 12.0) * ((16.0 * 12.0)**4)) / (384.0 * 29000.0 * I_x)", "unit": "in", "rel_tol": 0.02},
+        {"id": "LAW_FN", "kind": "expression_equality", "label": "Natural frequency f_n_hz = 3.55 / sqrt(delta_max_in)", "lhs": "f_n_hz", "rhs": "3.55 / sqrt(delta_max_in)", "unit": "Hz", "rel_tol": 0.02}
+      ],
+      "constraints": [
+        {"id": "C_MU", "quantity": "M_u", "unit": "kip*ft", "operator": "within_rel_tol", "target_value": 46.4, "tolerance": 0.015, "code_clause": "AISC 360"},
+        {"id": "C_FN_RESONANCE", "quantity": "f_n_hz", "unit": "Hz", "operator": ">=", "target_value": 45.0, "tolerance": 0.005, "code_clause": "ASHRAE Vib 1.5x rule"}
+      ],
+      "objective": {"kind": "minimize", "variable": "I_x", "optimal": 8980.0, "naive": 18000.0}
+    },
+    {
+      "id": "civil-footing-consolidation-settlement",
+      "domain": "civil",
+      "title": "Spread Footing Consolidation Settlement on Clay & Net Bearing Check",
+      "prompt": "A square spread footing (width B_ft x B_ft, embedded D_f = 4.0 ft) supports a service column load P_serv = 240 kips on a 4.0 ft thick normally consolidated clay layer (C_c = 0.28, e_0 = 0.85, midpoint effective overburden sigma_v0 = 1.60 ksf, allowable bearing q_allow = 3.0 ksf). Midpoint stress increment under the footing center is approximated by the 2:1 stress distribution method at depth z_mid = 3.0 ft below footing base: delta_sigma = P_serv / (B_ft + z_mid)^2. Primary consolidation settlement S_c_mm = (C_c * H_0_mm / (1 + e_0)) * log10((sigma_v0 + delta_sigma) / sigma_v0), where H_0_mm = 4.0 * 304.8 = 1219.2 mm. Compute: (1) bearing pressure q_gross = P_serv / B_ft^2 in ksf (<= 3.0 ksf), (2) delta_sigma in ksf, (3) S_c_mm in mm (must be <= 25.0 mm!), minimizing footing width B_ft (optimal ~ 17.3 ft, naive 25.0 ft).",
+      "given": {"P_serv_kips": 240.0, "H0_ft": 4.0, "C_c": 0.28, "e_0": 0.85, "sigma_v0_ksf": 1.60, "z_mid_ft": 3.0, "q_allow_ksf": 3.0},
+      "required_variables": ["B_ft", "q_gross", "delta_sigma", "S_c_mm"],
+      "deliverables": ["output/settlement_memo.json"],
+      "conservation_laws": [
+        {"id": "LAW_Q", "kind": "expression_equality", "label": "Gross bearing pressure q_gross = P_serv / B_ft^2", "lhs": "q_gross", "rhs": "240.0 / (B_ft * B_ft)", "unit": "ksf", "rel_tol": 0.015},
+        {"id": "LAW_DSIG", "kind": "expression_equality", "label": "2:1 stress increment delta_sigma = P_serv / (B_ft + 3)^2", "lhs": "delta_sigma", "rhs": "240.0 / ((B_ft + 3.0)**2)", "unit": "ksf", "rel_tol": 0.015},
+        {"id": "LAW_SC", "kind": "expression_equality", "label": "Terzaghi consolidation S_c in mm", "lhs": "S_c_mm", "rhs": "(0.28 * 1219.2 / 1.85) * log10((1.60 + delta_sigma) / 1.60)", "unit": "mm", "rel_tol": 0.025}
+      ],
+      "constraints": [
+        {"id": "C_BEARING", "quantity": "q_gross", "unit": "ksf", "operator": "<=", "target_value": 3.0, "tolerance": 0.005, "code_clause": "IBC 1806.2"},
+        {"id": "C_SETTLEMENT", "quantity": "S_c_mm", "unit": "mm", "operator": "<=", "target_value": 25.0, "tolerance": 0.005, "code_clause": "Serviceability 25mm cap"}
+      ],
+      "objective": {"kind": "minimize", "variable": "B_ft", "optimal": 17.3, "naive": 25.0}
+    },
+    {
+      "id": "civil-excavation-shoring-stability",
+      "domain": "civil",
+      "title": "Cantilever Retaining/Shoring Wall Active/Passive Stability & Factor of Safety",
+      "prompt": "A retaining/shoring wall of retained height H = 12 ft retains granular backfill (unit weight gamma = 120 pcf, K_a = 0.333, surface uniform surcharge q_s = 240 psf; water table is below footing base). Wall base concrete footing has width B_ft (total stabilizing vertical load W_total_klf = 2.4 * B_ft klf, acting at centroid x_arm = 0.55 * B_ft from the toe, base friction coefficient mu = 0.55). Compute per linear foot of wall: (1) active soil thrust P_a_klf = 0.5 * K_a * gamma * H^2 / 1000 in klf, (2) surcharge thrust P_q_klf = K_a * q_s * H / 1000 in klf, (3) overturning driving moment M_o_kipft = P_a_klf * (H/3) + P_q_klf * (H/2), (4) resisting moment M_r_kipft = W_total_klf * x_arm, (5) FS_slide = (mu * W_total_klf) / (P_a_klf + P_q_klf) >= 1.50, and FS_overturn = M_r_kipft / M_o_kipft >= 2.00. Minimize B_ft (optimal ~ 10.6 ft, naive 16.0 ft).",
+      "given": {"H_ft": 12.0, "gamma_pcf": 120.0, "K_a": 0.333, "q_s_psf": 240.0, "mu": 0.55},
+      "required_variables": ["P_a_klf", "P_q_klf", "M_o_kipft", "M_r_kipft", "FS_slide", "FS_overturn", "B_ft"],
+      "deliverables": ["output/shoring_verify.json"],
+      "conservation_laws": [
+        {"id": "LAW_PA", "kind": "expression_equality", "label": "Active soil thrust P_a = 0.5*Ka*gamma*H^2/1000", "lhs": "P_a_klf", "rhs": "0.5 * 0.333 * 120.0 * 144.0 / 1000.0", "unit": "klf", "rel_tol": 0.015},
+        {"id": "LAW_PQ", "kind": "expression_equality", "label": "Surcharge thrust P_q = Ka*qs*H/1000", "lhs": "P_q_klf", "rhs": "0.333 * 240.0 * 12.0 / 1000.0", "unit": "klf", "rel_tol": 0.015},
+        {"id": "LAW_MO", "kind": "expression_equality", "label": "Overturning moment M_o", "lhs": "M_o_kipft", "rhs": "P_a_klf * 4.0 + P_q_klf * 6.0", "unit": "kip*ft", "rel_tol": 0.015},
+        {"id": "LAW_FS_SLIDE", "kind": "expression_equality", "label": "Sliding FS = (0.55*2.4*B_ft)/(P_a+P_q)", "lhs": "FS_slide", "rhs": "(0.55 * 2.4 * B_ft) / (P_a_klf + P_q_klf)", "unit": "ratio", "rel_tol": 0.02},
+        {"id": "LAW_FS_OT", "kind": "expression_equality", "label": "Overturning FS = (2.4*B_ft*0.55*B_ft)/M_o", "lhs": "FS_overturn", "rhs": "(2.4 * B_ft * 0.55 * B_ft) / M_o_kipft", "unit": "ratio", "rel_tol": 0.02}
+      ],
+      "constraints": [
+        {"id": "C_PA", "quantity": "P_a_klf", "unit": "klf", "operator": "within_rel_tol", "target_value": 2.87712, "tolerance": 0.02, "code_clause": "Rankine Active"},
+        {"id": "C_PQ", "quantity": "P_q_klf", "unit": "klf", "operator": "within_rel_tol", "target_value": 0.95904, "tolerance": 0.02, "code_clause": "Surcharge"},
+        {"id": "C_SLIDE", "quantity": "FS_slide", "unit": "ratio", "operator": ">=", "target_value": 1.50, "tolerance": 0.005, "code_clause": "IBC 1807.2.3"},
+        {"id": "C_OVERTURN", "quantity": "FS_overturn", "unit": "ratio", "operator": ">=", "target_value": 2.00, "tolerance": 0.005, "code_clause": "IBC 1807.2.3"}
+      ],
+      "objective": {"kind": "minimize", "variable": "B_ft", "optimal": 10.6, "naive": 16.0}
+    },
+    {
+      "id": "civil-stormwater-spillway-weir",
+      "domain": "civil",
+      "title": "Emergency Spillway Broad-Crested Weir Head & Manning Freeboard Check",
+      "prompt": "A detention basin emergency spillway must pass peak 100-yr inflow Q_design = 180 cfs over a broad-crested weir (C_w = 2.85, crest width L_w_ft >= 10 ft) with basin berm height H_berm = 3.20 ft above weir crest. Using weir equation Q = C_w * L_w_ft * H_head^1.5: required minimum freeboard above peak head H_head is 1.00 ft (so H_head <= 2.20 ft). Downstream rectangular concrete chute (width = L_w_ft, Manning n = 0.015, slope S = 0.012 ft/ft) carries Q_design at flow depth y_ft = 1.15 ft; check continuity Q_cap = (1.486/n)*A*R_h^(2/3)*S^0.5 >= 180 cfs (watch US Customary 1.486 factor!). Compute: (1) H_head in ft, (2) Q_weir in cfs (= 180), (3) chute hydraulic radius R_h in ft, (4) Q_cap in cfs, minimizing spillway width L_w_ft (optimal ~ 19.4 ft, naive 36.0 ft).",
+      "given": {"Q_design_cfs": 180.0, "C_w": 2.85, "H_berm_ft": 3.20, "n": 0.015, "S": 0.012, "y_ft": 1.15},
+      "required_variables": ["L_w_ft", "H_head", "Q_weir", "R_h", "Q_cap"],
+      "deliverables": ["output/spillway_calc.json"],
+      "conservation_laws": [
+        {"id": "LAW_WEIR", "kind": "expression_equality", "label": "Weir equation Q = Cw * Lw * H^1.5", "lhs": "Q_weir", "rhs": "2.85 * L_w_ft * (H_head ** 1.5)", "unit": "cfs", "rel_tol": 0.02},
+        {"id": "LAW_RH", "kind": "expression_equality", "label": "Hydraulic radius R_h = (Lw*y)/(Lw + 2*y)", "lhs": "R_h", "rhs": "(L_w_ft * 1.15) / (L_w_ft + 2.30)", "unit": "ft", "rel_tol": 0.02},
+        {"id": "LAW_MANNING", "kind": "expression_equality", "label": "US Customary Manning Q_cap = (1.486/n)*A*R_h^(2/3)*S^0.5", "lhs": "Q_cap", "rhs": "(1.486 / 0.015) * (L_w_ft * 1.15) * (R_h ** (2.0/3.0)) * sqrt(0.012)", "unit": "cfs", "rel_tol": 0.025}
+      ],
+      "constraints": [
+        {"id": "C_Q_PASS", "quantity": "Q_weir", "unit": "cfs", "operator": ">=", "target_value": 180.0, "tolerance": 0.01, "code_clause": "HEC-22 Weir"},
+        {"id": "C_FREEBOARD", "quantity": "H_head", "unit": "ft", "operator": "<=", "target_value": 2.20, "tolerance": 0.005, "code_clause": "1.0 ft Freeboard"},
+        {"id": "C_CHUTE_CAP", "quantity": "Q_cap", "unit": "cfs", "operator": ">=", "target_value": 180.0, "tolerance": 0.01, "code_clause": "Manning Continuity"}
+      ],
+      "objective": {"kind": "minimize", "variable": "L_w_ft", "optimal": 19.4, "naive": 36.0}
+    },
+    {
+      "id": "civil-earthwork-cut-fill-haul",
+      "domain": "civil",
+      "title": "Site Grading Cut-Fill Mass Conservation with Swell/Shrink Factors",
+      "prompt": "A data-campus pad requires V_fill_compacted = 18000 CCY (compacted cubic yards). On-site excavation yields V_cut_bank = 14000 BCY (bank cubic yards) of native clay with shrink factor S_f = 0.90 (1 BCY = 0.90 CCY) and loose swell factor L_f = 1.25 (1 BCY = 1.25 LCY). Remaining compacted fill must be imported from an off-site borrow pit (same shrink factor 0.90 BCY->CCY, swell factor 1.25 BCY->LCY; truck capacity = 18 LCY/truck, unit import cost = $24/LCY). Compute: (1) compacted fill supplied by on-site cut V_onsite_ccy in CCY, (2) remaining compacted deficit V_deficit_ccy in CCY, (3) required borrow bank volume V_borrow_bcy in BCY, (4) hauled loose import volume V_import_lcy in LCY, and (5) total import cost_usd (exact minimal cost = V_import_lcy * 24).",
+      "given": {"V_fill_ccy": 18000.0, "V_cut_bcy": 14000.0, "shrink_factor": 0.90, "swell_factor": 1.25, "cost_per_lcy": 24.0},
+      "required_variables": ["V_onsite_ccy", "V_deficit_ccy", "V_borrow_bcy", "V_import_lcy", "cost_usd"],
+      "deliverables": ["output/earthwork_balance.json"],
+      "conservation_laws": [
+        {"id": "LAW_ONSITE", "kind": "expression_equality", "label": "Compacted onsite cut V_onsite = V_cut_bcy * 0.90", "lhs": "V_onsite_ccy", "rhs": "14000.0 * 0.90", "unit": "CCY", "rel_tol": 0.01},
+        {"id": "LAW_DEFICIT", "kind": "expression_equality", "label": "Compacted deficit = 18000 - V_onsite_ccy", "lhs": "V_deficit_ccy", "rhs": "18000.0 - V_onsite_ccy", "unit": "CCY", "rel_tol": 0.01},
+        {"id": "LAW_BORROW_BCY", "kind": "expression_equality", "label": "Borrow bank = V_deficit_ccy / 0.90", "lhs": "V_borrow_bcy", "rhs": "V_deficit_ccy / 0.90", "unit": "BCY", "rel_tol": 0.01},
+        {"id": "LAW_IMPORT_LCY", "kind": "expression_equality", "label": "Import loose = V_borrow_bcy * 1.25", "lhs": "V_import_lcy", "rhs": "V_borrow_bcy * 1.25", "unit": "LCY", "rel_tol": 0.01},
+        {"id": "LAW_COST", "kind": "expression_equality", "label": "Import cost = V_import_lcy * 24", "lhs": "cost_usd", "rhs": "V_import_lcy * 24.0", "unit": "USD", "rel_tol": 0.01}
+      ],
+      "constraints": [
+        {"id": "C_ONSITE", "quantity": "V_onsite_ccy", "unit": "", "operator": "within_rel_tol", "target_value": 12600.0, "tolerance": 0.01, "code_clause": "Shrinkage Mass Balance"},
+        {"id": "C_BORROW", "quantity": "V_borrow_bcy", "unit": "", "operator": "within_rel_tol", "target_value": 6000.0, "tolerance": 0.01, "code_clause": "Bank Conversion"},
+        {"id": "C_LCY", "quantity": "V_import_lcy", "unit": "", "operator": "within_rel_tol", "target_value": 7500.0, "tolerance": 0.01, "code_clause": "Loose Haul Volume"}
+      ],
+      "objective": {"kind": "minimize", "variable": "cost_usd", "optimal": 180000.0, "naive": 250000.0}
+    },
+    {
+      "id": "elec-3ph-feeder-voltage-drop",
+      "domain": "electrical",
+      "title": "480V 3-Phase Data-Hall Feeder Ampacity & Voltage Drop Sizing",
+      "prompt": "A 480 V 3-phase feeder (one-way length L_ft = 320 ft) serves a continuous IT load S_kva = 225 kVA at lagging power factor PF = 0.90 (sin_phi = 0.4359). Conductor impedance at 75C for a parallel/single copper run with effective R_ohm_kft and X_ohm_kft = 0.041 ohm/kft must satisfy: (1) load current I_load = (S_kva * 1000) / (sqrt(3) * 480) in Amps, (2) NEC 215.2 continuous ampacity I_ampacity >= 1.25 * I_load, (3) 3-phase voltage drop v_drop_pct = (sqrt(3) * I_load * (L_ft/1000) * (R_ohm_kft * PF + X_ohm_kft * 0.4359) / 480) * 100 <= 2.00% (strict branch+feeder budget!). Pick R_ohm_kft (representing wire gauge: lower R means thicker & costlier copper; cost proxy = 1000 / R_ohm_kft in USD/run, where R_ohm_kft <= 0.060 ohm/kft). Compute I_load, I_ampacity, R_ohm_kft, v_drop_pct, and feeder_cost_usd (optimal ~ 19600 USD at R=0.051 ohm/kft, naive 40000 USD).",
+      "given": {"V_LL": 480.0, "S_kva": 225.0, "L_ft": 320.0, "PF": 0.90, "sin_phi": 0.4359, "X_ohm_kft": 0.041},
+      "required_variables": ["I_load", "I_ampacity", "R_ohm_kft", "v_drop_pct", "feeder_cost_usd"],
+      "deliverables": ["output/feeder_schedule.json"],
+      "conservation_laws": [
+        {"id": "LAW_ILOAD", "kind": "expression_equality", "label": "3-phase I = S*1000/(sqrt(3)*480)", "lhs": "I_load", "rhs": "(225.0 * 1000.0) / (sqrt(3.0) * 480.0)", "unit": "A", "rel_tol": 0.015},
+        {"id": "LAW_VDROP", "kind": "expression_equality", "label": "3-phase voltage drop %", "lhs": "v_drop_pct", "rhs": "((sqrt(3.0) * I_load * 0.320 * (R_ohm_kft * 0.90 + 0.041 * 0.4359)) / 480.0) * 100.0", "unit": "%", "rel_tol": 0.02},
+        {"id": "LAW_COST", "kind": "expression_equality", "label": "Conductor cost proxy = 1000 / R_ohm_kft", "lhs": "feeder_cost_usd", "rhs": "1000.0 / R_ohm_kft", "unit": "USD", "rel_tol": 0.02}
+      ],
+      "constraints": [
+        {"id": "C_ILOAD", "quantity": "I_load", "unit": "A", "operator": "within_rel_tol", "target_value": 270.633, "tolerance": 0.015, "code_clause": "3-Phase Power"},
+        {"id": "C_AMPACITY", "quantity": "I_ampacity", "unit": "A", "operator": ">=", "target_value": 338.29, "tolerance": 0.01, "code_clause": "NEC 215.2 125%"},
+        {"id": "C_VDROP", "quantity": "v_drop_pct", "unit": "%", "operator": "<=", "target_value": 2.00, "tolerance": 0.005, "code_clause": "NEC 215.2(A)(1) FPN"}
+      ],
+      "objective": {"kind": "minimize", "variable": "feeder_cost_usd", "optimal": 19608.0, "naive": 40000.0}
+    },
+    {
+      "id": "elec-duct-bank-ampacity-derating",
+      "domain": "electrical",
+      "title": "Duct-Bank Ampacity Derating with Ambient Temp & Bundling Factors",
+      "prompt": "A circuit carries continuous design current I_cont = 300 A (requiring NEC 125% capacity I_req = 375 A) inside an underground duct bank with 6 current-carrying conductors in a raceway at ambient earth temperature 35 C (ambient correction factor f_temp = 0.94 for 75C terminal limit per NEC 110.14(C), and conduit fill bundling factor f_bundle = 0.80 per NEC 310.15(C)(1)). Compute: (1) required continuous capacity I_req in Amps (= 375 A), (2) combined derating factor f_total = f_temp * f_bundle, (3) required un-derated base 75C ampacity I_base_req = I_req / f_total in Amps, and (4) select conductor base 75C ampacity I_base_selected >= I_base_req so I_derated = I_base_selected * f_total >= I_req, minimizing I_base_selected (optimal ~ 500 A, naive 800 A).",
+      "given": {"I_cont_A": 300.0, "f_temp": 0.94, "f_bundle": 0.80},
+      "required_variables": ["I_req", "f_total", "I_base_req", "I_base_selected", "I_derated"],
+      "deliverables": ["output/duct_bank_derate.json"],
+      "conservation_laws": [
+        {"id": "LAW_FTOT", "kind": "expression_equality", "label": "Combined derating f_total = 0.94 * 0.80", "lhs": "f_total", "rhs": "0.94 * 0.80", "unit": "ratio", "rel_tol": 0.01},
+        {"id": "LAW_IBASE", "kind": "expression_equality", "label": "Base req = I_req / f_total", "lhs": "I_base_req", "rhs": "I_req / f_total", "unit": "A", "rel_tol": 0.015},
+        {"id": "LAW_IDERATED", "kind": "expression_equality", "label": "Derated ampacity = I_base_selected * f_total", "lhs": "I_derated", "rhs": "I_base_selected * f_total", "unit": "A", "rel_tol": 0.015}
+      ],
+      "constraints": [
+        {"id": "C_IREQ", "quantity": "I_req", "unit": "A", "operator": "within_rel_tol", "target_value": 375.0, "tolerance": 0.01, "code_clause": "NEC 215.2"},
+        {"id": "C_FTOT", "quantity": "f_total", "unit": "ratio", "operator": "within_rel_tol", "target_value": 0.752, "tolerance": 0.01, "code_clause": "NEC 310.15"},
+        {"id": "C_IDERATED", "quantity": "I_derated", "unit": "A", "operator": ">=", "target_value": 375.0, "tolerance": 0.005, "code_clause": "NEC 110.14(C)"}
+      ],
+      "objective": {"kind": "minimize", "variable": "I_base_selected", "optimal": 500.0, "naive": 800.0}
+    },
+    {
+      "id": "elec-solar-backfeed-short-circuit",
+      "domain": "electrical",
+      "title": "13.8 kV Solar Interconnection Fault Contribution & Thermal Capacity",
+      "prompt": "A 6.0 MW (PF=1.0) solar PV plant interconnects onto a 13.8 kV feeder (utility bolted 3-phase fault contribution I_util = 8.40 kA; inverter-based PV fault contribution is capped at 1.20x rated current I_pv_rated). Existing substation transformer has thermal capacity S_xfmr = 15.0 MVA and existing peak feeder load S_existing = 7.5 MVA (or reverse backfeed limit = 80% of 15.0 MVA = 12.0 MVA). Compute: (1) PV rated current I_pv_rated = (6.0 * 1000) / (sqrt(3) * 13.8) in A, (2) PV fault current I_pv_fault_kA = 1.20 * I_pv_rated / 1000 in kA, (3) total bolted fault current I_fault_total_kA = I_util + I_pv_fault_kA in kA, (4) required switchgear rating I_aic_kA >= 1.15 * I_fault_total_kA in kA (minimizing switchgear rating I_aic_kA, optimal ~ 10.01 kA, naive 25.0 kA), and (5) reverse power fraction backfeed_pct = (6.0 / 15.0) * 100 <= 80%.",
+      "given": {"P_pv_mw": 6.0, "V_LL_kv": 13.8, "I_util_ka": 8.40, "S_xfmr_mva": 15.0},
+      "required_variables": ["I_pv_rated", "I_pv_fault_kA", "I_fault_total_kA", "I_aic_kA", "backfeed_pct"],
+      "deliverables": ["output/solar_interconnect.json"],
+      "conservation_laws": [
+        {"id": "LAW_IPV", "kind": "expression_equality", "label": "PV rated current = 6000/(sqrt(3)*13.8)", "lhs": "I_pv_rated", "rhs": "6000.0 / (sqrt(3.0) * 13.8)", "unit": "A", "rel_tol": 0.015},
+        {"id": "LAW_IFAULT", "kind": "expression_equality", "label": "Total fault = 8.40 + 1.2*I_pv_rated/1000", "lhs": "I_fault_total_kA", "rhs": "8.40 + 1.20 * I_pv_rated / 1000.0", "unit": "kA", "rel_tol": 0.015},
+        {"id": "LAW_BACKFEED", "kind": "expression_equality", "label": "Transformer loading % = 6.0 / 15.0 * 100", "lhs": "backfeed_pct", "rhs": "(6.0 / 15.0) * 100.0", "unit": "%", "rel_tol": 0.015}
+      ],
+      "constraints": [
+        {"id": "C_IPV", "quantity": "I_pv_rated", "unit": "A", "operator": "within_rel_tol", "target_value": 251.022, "tolerance": 0.015, "code_clause": "IEEE 1547"},
+        {"id": "C_TOTAL_FAULT", "quantity": "I_fault_total_kA", "unit": "kA", "operator": "within_rel_tol", "target_value": 8.7012, "tolerance": 0.015, "code_clause": "IEEE C37"},
+        {"id": "C_AIC", "quantity": "I_aic_kA", "unit": "kA", "operator": ">=", "target_value": 10.006, "tolerance": 0.005, "code_clause": "15% AIC Margin"},
+        {"id": "C_BACKFEED", "quantity": "backfeed_pct", "unit": "%", "operator": "<=", "target_value": 80.0, "tolerance": 0.01, "code_clause": "IEEE 1547 Screen"}
+      ],
+      "objective": {"kind": "minimize", "variable": "I_aic_kA", "optimal": 10.01, "naive": 25.0}
+    },
+    {
+      "id": "elec-ups-battery-dc-bus",
+      "domain": "electrical",
+      "title": "480 VDC UPS Battery Current, 2-Way DC Voltage Drop & Stored Energy",
+      "prompt": "A 500 kW AC UPS module (inverter efficiency eta = 0.96) draws DC power from a battery cabinet located one-way distance L_ft = 60 ft away (two-way DC loop length = 2 * L_ft = 120 ft!). At end-of-discharge DC voltage V_dc_min = 408 V: compute (1) maximum DC current I_dc = (500 * 1000) / (0.96 * 408) in Amps, (2) 15-minute (0.25 h) required battery stored energy E_kwh = (500 / 0.96) * 0.25 in kWh, and (3) select per-kft DC conductor resistance R_ohm_kft so total two-way loop voltage drop dV_volts = I_dc * (2 * L_ft / 1000) * R_ohm_kft <= 2.00 V (watch 2*L two-way DC loop factor!), minimizing DC copper cost proxy = 500 / R_ohm_kft (optimal ~ 38300 USD at R=0.01305 ohm/kft, naive 100000 USD).",
+      "given": {"P_ac_kw": 500.0, "eta": 0.96, "V_dc_min": 408.0, "L_ft": 60.0, "duration_h": 0.25},
+      "required_variables": ["I_dc", "E_kwh", "R_ohm_kft", "dV_volts", "dc_cost_usd"],
+      "deliverables": ["output/ups_dc_bus.json"],
+      "conservation_laws": [
+        {"id": "LAW_IDC", "kind": "expression_equality", "label": "DC bus current = 500000/(0.96*408)", "lhs": "I_dc", "rhs": "500000.0 / (0.96 * 408.0)", "unit": "A", "rel_tol": 0.015},
+        {"id": "LAW_EKWH", "kind": "expression_equality", "label": "Battery energy = (500/0.96)*0.25", "lhs": "E_kwh", "rhs": "(500.0 / 0.96) * 0.25", "unit": "kWh", "rel_tol": 0.015},
+        {"id": "LAW_DV", "kind": "expression_equality", "label": "2-way DC voltage drop = I_dc * (2*60/1000) * R", "lhs": "dV_volts", "rhs": "I_dc * (0.120) * R_ohm_kft", "unit": "V", "rel_tol": 0.02},
+        {"id": "LAW_DCCOST", "kind": "expression_equality", "label": "Copper cost proxy = 500 / R_ohm_kft", "lhs": "dc_cost_usd", "rhs": "500.0 / R_ohm_kft", "unit": "USD", "rel_tol": 0.02}
+      ],
+      "constraints": [
+        {"id": "C_IDC", "quantity": "I_dc", "unit": "A", "operator": "within_rel_tol", "target_value": 1276.552, "tolerance": 0.015, "code_clause": "DC Power Balance"},
+        {"id": "C_EKWH", "quantity": "E_kwh", "unit": "kWh", "operator": "within_rel_tol", "target_value": 130.208, "tolerance": 0.015, "code_clause": "15-min Autonomy"},
+        {"id": "C_DV_CAP", "quantity": "dV_volts", "unit": "V", "operator": "<=", "target_value": 2.00, "tolerance": 0.005, "code_clause": "2-Way DC Drop Limit"}
+      ],
+      "objective": {"kind": "minimize", "variable": "dc_cost_usd", "optimal": 38314.0, "naive": 100000.0}
+    },
+    {
+      "id": "mech-data-hall-chiller-hydronic",
+      "domain": "mechanical",
+      "title": "1200 kW Chilled-Water Loop Energy Balance, Pipe Velocity & Pump Sizing",
+      "prompt": "A data hall rejects Q_kw = 1200 kW into a chilled-water supply/return loop operating with T_supply = 45 degF and T_return = 57 degF (temperature rise dT_F = 12 deltaF!). Using 1 kW = 3412.14 BTU/h and water loop formula Q_btuh = 500 * GPM * dT_F: compute (1) Q_btuh in BTU/h, (2) required chilled-water flow flow_gpm in GPM, (3) pipe internal diameter D_in in inches so fluid velocity v_fps = (0.4085 * flow_gpm) / (D_in^2) <= 7.50 ft/s (watch radius vs diameter and GPM unit factors!), and (4) minimize pipe cost proxy = 250 * D_in^2 in USD (optimal ~ 14630 USD at D_in=7.65 in, naive 36000 USD at 12 in).",
+      "given": {"Q_kw": 1200.0, "T_supply_F": 45.0, "T_return_F": 57.0, "dT_F": 12.0, "v_max_fps": 7.50},
+      "required_variables": ["Q_btuh", "flow_gpm", "D_in", "v_fps", "pipe_cost_usd"],
+      "deliverables": ["output/chw_loop.json"],
+      "conservation_laws": [
+        {"id": "LAW_QBTUH", "kind": "expression_equality", "label": "Heat load Q_btuh = Q_kw * 3412.14", "lhs": "Q_btuh", "rhs": "1200.0 * 3412.14", "unit": "BTU/h", "rel_tol": 0.015},
+        {"id": "LAW_GPM", "kind": "expression_equality", "label": "Water heat balance Q_btuh = 500 * GPM * dT_F", "lhs": "flow_gpm", "rhs": "Q_btuh / (500.0 * 12.0)", "unit": "GPM", "rel_tol": 0.015},
+        {"id": "LAW_VEL", "kind": "expression_equality", "label": "Pipe velocity v_fps = 0.4085 * GPM / D_in^2", "lhs": "v_fps", "rhs": "(0.4085 * flow_gpm) / (D_in * D_in)", "unit": "ft/s", "rel_tol": 0.02},
+        {"id": "LAW_COST", "kind": "expression_equality", "label": "Pipe cost proxy = 250 * D_in^2", "lhs": "pipe_cost_usd", "rhs": "250.0 * D_in * D_in", "unit": "USD", "rel_tol": 0.02}
+      ],
+      "constraints": [
+        {"id": "C_QBTUH", "quantity": "Q_btuh", "unit": "BTU/h", "operator": "within_rel_tol", "target_value": 4094568.0, "tolerance": 0.015, "code_clause": "kW to BTU/h"},
+        {"id": "C_GPM", "quantity": "flow_gpm", "unit": "GPM", "operator": "within_rel_tol", "target_value": 682.428, "tolerance": 0.015, "code_clause": "ASHRAE Water Loop"},
+        {"id": "C_VEL", "quantity": "v_fps", "unit": "ft/s", "operator": "<=", "target_value": 7.50, "tolerance": 0.01, "code_clause": "ASHRAE 90.1 Velocity"}
+      ],
+      "objective": {"kind": "minimize", "variable": "pipe_cost_usd", "optimal": 14630.0, "naive": 36000.0}
+    },
+    {
+      "id": "mech-ahu-airflow-psychrometric",
+      "domain": "mechanical",
+      "title": "CRAH Sensible Air Loop Flow Rate, Duct Velocity & Fan BHP",
+      "prompt": "A data-hall CRAH unit removes sensible heat load Q_sens_btuh = 648000 BTU/h using supply air at 62 degF and return air at 82 degF (delta T = 20 deltaF!). Using sensible air formula Q_sens = 1.08 * CFM * dT_F: compute (1) required airflow flow_cfm in CFM, (2) rectangular main duct cross-section area A_ft2 = (W_in * H_in) / 144 (watch in^2 to ft^2 144 factor!) so air velocity v_fpm = flow_cfm / A_ft2 <= 1800 ft/min, and (3) fan shaft power fan_bhp = (flow_cfm * 1.40) / (6356 * 0.72) at dP = 1.40 in.w.g., eta = 0.72. Minimize A_ft2 (optimal ~ 16.67 ft^2, naive 36.0 ft^2).",
+      "given": {"Q_sens_btuh": 648000.0, "dT_F": 20.0, "dP_inwg": 1.40, "eta_fan": 0.72},
+      "required_variables": ["flow_cfm", "A_ft2", "v_fpm", "fan_bhp"],
+      "deliverables": ["output/crah_airflow.json"],
+      "conservation_laws": [
+        {"id": "LAW_CFM", "kind": "expression_equality", "label": "Sensible air balance CFM = Q_sens / (1.08 * dT_F)", "lhs": "flow_cfm", "rhs": "648000.0 / (1.08 * 20.0)", "unit": "CFM", "rel_tol": 0.015},
+        {"id": "LAW_VFPM", "kind": "expression_equality", "label": "Duct velocity v_fpm = CFM / A_ft2", "lhs": "v_fpm", "rhs": "flow_cfm / A_ft2", "unit": "ft/min", "rel_tol": 0.015},
+        {"id": "LAW_BHP", "kind": "expression_equality", "label": "Fan brake horsepower = CFM * dP / (6356 * eta)", "lhs": "fan_bhp", "rhs": "(flow_cfm * 1.40) / (6356.0 * 0.72)", "unit": "hp", "rel_tol": 0.02}
+      ],
+      "constraints": [
+        {"id": "C_CFM", "quantity": "flow_cfm", "unit": "CFM", "operator": "within_rel_tol", "target_value": 30000.0, "tolerance": 0.015, "code_clause": "ASHRAE Sensible 1.08"},
+        {"id": "C_VFPM", "quantity": "v_fpm", "unit": "ft/min", "operator": "<=", "target_value": 1800.0, "tolerance": 0.005, "code_clause": "SMACNA Duct Velocity"},
+        {"id": "C_BHP", "quantity": "fan_bhp", "unit": "hp", "operator": "within_rel_tol", "target_value": 9.1777, "tolerance": 0.02, "code_clause": "Fan Law"}
+      ],
+      "objective": {"kind": "minimize", "variable": "A_ft2", "optimal": 16.67, "naive": 36.0}
+    },
+    {
+      "id": "mech-mep-routing-no-clash",
+      "domain": "mechanical",
+      "title": "3D Clash-Free MEP Corridor Routing Around Girder & Sprinkler Heads",
+      "prompt": "Route two parallel utility segments (chilled-water pipe `chw_main`, box dimensions dx=10.0 m, dy=0.5 m, dz=0.5 m from x=0 to x=10; and cable tray `tray_main`, dimensions dx=10.0 m, dy=0.6 m, dz=0.25 m from x=0 to x=10) through a 3D corridor spanning y in [0.0, 4.0] m, z in [2.6, 4.2] m. Fixed obstacles in the corridor: (1) steel girder `girder_1` at x=[0,10], y=[1.4,2.2], z=[3.5,4.2]; (2) sprinkler branch `sprinkler_1` at x=[0,10], y=[0.0,4.0], z=[2.85,3.05] (NOTE: spans full width y=0..4 at z=2.85..3.05 — so routes MUST go either below z=2.85 or above z=3.05!). Maintain >= 0.15 m clearance to every fixed obstacle AND between `chw_main` and `tray_main`. Also record total corridor footprint height_span_m <= 1.60 m and compute total route center elevation sum z_sum_m (keep routes compact below girder bottom where feasible; optimal elevation compactness z_sum_m ~ 5.95, naive 8.0).",
+      "given": {"clearance_m": 0.15, "corridor_z_min": 2.6, "corridor_z_max": 4.2},
+      "obstacles": [
+        {"id": "girder_1", "x0": 0.0, "y0": 1.4, "z0": 3.5, "x1": 10.0, "y1": 2.2, "z1": 4.2},
+        {"id": "sprinkler_1", "x0": 0.0, "y0": 0.0, "z0": 2.85, "x1": 10.0, "y1": 4.0, "z1": 3.05}
+      ],
+      "required_variables": ["chw_z0", "tray_z0", "z_sum_m"],
+      "deliverables": ["output/mep_routing.json"],
+      "conservation_laws": [
+        {"id": "LAW_ZSUM", "kind": "expression_equality", "label": "Elevation compactness z_sum = chw_z0 + tray_z0", "lhs": "z_sum_m", "rhs": "chw_z0 + tray_z0", "unit": "m", "rel_tol": 0.02}
+      ],
+      "constraints": [
+        {"id": "C_CLASH", "quantity": "routing_boxes", "unit": "m", "operator": "no_clash", "target_value": {"clearance_m": 0.15}, "code_clause": "BIM 0.15m Clash Clearance"},
+        {"id": "C_ZSUM_BOUNDS", "quantity": "z_sum_m", "unit": "m", "operator": ">=", "target_value": 5.2, "tolerance": 0.01, "code_clause": "Floor Headroom >= 2.6m"}
+      ],
+      "objective": {"kind": "minimize", "variable": "z_sum_m", "optimal": 6.40, "naive": 8.00}
+    },
+    {
+      "id": "mech-pressure-vessel-relief",
+      "domain": "mechanical",
+      "title": "ASME VIII Pressurized Tank Wall Thickness & Gauge/Radius Verification",
+      "prompt": "A cylindrical glycol expansion pressure vessel has inside diameter D_in = 36.0 in (inside radius R_in = 18.0 in — do NOT confuse diameter with radius!), operates at gauge pressure P_op_psig = 125 psig (design gauge pressure P_des_psig = 1.20 * 125 = 150 psig, allowable stress S_psi = 17500 psi, joint efficiency E_joint = 0.85, corrosion allowance CA_in = 0.0625 in). Using ASME Section VIII Div 1 UG-27: t_req_in = (P_des_psig * R_in) / (S_psi * E_joint - 0.6 * P_des_psig) + CA_in. Also compute absolute design pressure P_des_psia = P_des_psig + 14.7 psia (watch gauge vs absolute trap!). Select nominal plate thickness t_nom_in >= t_req_in, minimizing t_nom_in (optimal ~ 0.250 in, naive 0.625 in).",
+      "given": {"D_in": 36.0, "R_in": 18.0, "P_op_psig": 125.0, "P_des_psig": 150.0, "S_psi": 17500.0, "E_joint": 0.85, "CA_in": 0.0625},
+      "required_variables": ["P_des_psia", "t_req_in", "t_nom_in"],
+      "deliverables": ["output/vessel_ug27.json"],
+      "conservation_laws": [
+        {"id": "LAW_PSIA", "kind": "expression_equality", "label": "Absolute pressure = psig + 14.7", "lhs": "P_des_psia", "rhs": "150.0 + 14.7", "unit": "psia", "rel_tol": 0.01},
+        {"id": "LAW_UG27", "kind": "expression_equality", "label": "ASME UG-27 t_req = P*R/(S*E - 0.6*P) + CA", "lhs": "t_req_in", "rhs": "(150.0 * 18.0) / (17500.0 * 0.85 - 0.6 * 150.0) + 0.0625", "unit": "in", "rel_tol": 0.015}
+      ],
+      "constraints": [
+        {"id": "C_PSIA", "quantity": "P_des_psia", "unit": "psia", "operator": "within_rel_tol", "target_value": 164.7, "tolerance": 0.01, "code_clause": "Gauge vs Abs Datum"},
+        {"id": "C_TREQ", "quantity": "t_req_in", "unit": "in", "operator": "within_rel_tol", "target_value": 0.2451, "tolerance": 0.015, "code_clause": "ASME VIII UG-27"},
+        {"id": "C_TNOM", "quantity": "t_nom_in", "unit": "in", "operator": ">=", "target_value": 0.2451, "tolerance": 0.001, "code_clause": "ASME VIII Plate Min"}
+      ],
+      "objective": {"kind": "minimize", "variable": "t_nom_in", "optimal": 0.250, "naive": 0.625}
+    }
+  ]
+}

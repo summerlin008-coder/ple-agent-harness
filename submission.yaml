@@ -1,0 +1,12 @@
+name: checkable-ple-harness
+model_api: google-cloud/gemini-4-neon
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  REASONING_EFFORT: "high"
+  MAX_OUTPUT_TOKENS: "32000"
+  MAX_REPAIR_ROUNDS: "3"
+  STRICT_NON_REGRESSION: "true"
+  LOG_LEVEL: "info"

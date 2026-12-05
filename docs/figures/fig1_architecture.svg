@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 420" width="1120" height="420" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+  <rect width="1120" height="420" fill="#F7F8FA"/>
+  <rect x="20" y="18" width="1080" height="384" rx="10" fill="#FFFFFF" stroke="#DCE2EA" stroke-width="1.5"/>
+
+  <text x="44" y="52" font-size="18" font-weight="700" fill="#0F172A">Figure 1. Checkable PLE Agent Harness — Verification-and-Repair Loop Architecture</text>
+  <text x="44" y="74" font-size="12.5" fill="#526071">Task-agnostic extraction, deterministic physical &amp; dimensional verification, and transactional non-regression patching inside serve/taskbridge containers</text>
+
+  <!-- Official Protocol Box -->
+  <rect x="44" y="102" width="190" height="190" rx="8" fill="#EFF2F6" stroke="#94A3B8" stroke-width="1.2"/>
+  <text x="60" y="128" font-size="13" font-weight="700" fill="#0F172A">PLE Task Container</text>
+  <text x="60" y="148" font-size="11.5" fill="#526071">WebSocket Serve Protocol v1</text>
+  <rect x="60" y="164" width="158" height="28" rx="5" fill="#FFFFFF" stroke="#DCE2EA"/>
+  <text x="70" y="182" font-size="11.5" fill="#0F172A">taskbridge.Session</text>
+  <rect x="60" y="200" width="158" height="28" rx="5" fill="#FFFFFF" stroke="#DCE2EA"/>
+  <text x="70" y="218" font-size="11.5" fill="#0F172A">bash / read / write / MCP</text>
+  <rect x="60" y="236" width="158" height="36" rx="5" fill="#E8F0FE" stroke="#0B57D0"/>
+  <text x="70" y="252" font-size="11" font-weight="600" fill="#0B57D0">Egress Proxy Only</text>
+  <text x="70" y="266" font-size="10.5" fill="#0B57D0">google-cloud/gemini-4-neon</text>
+
+  <!-- Arrow 1 -->
+  <line x1="234" y1="196" x2="266" y2="196" stroke="#0B57D0" stroke-width="2"/>
+  <polygon points="266,191 276,196 266,201" fill="#0B57D0"/>
+
+  <!-- Phase 1 Extractor -->
+  <rect x="276" y="102" width="215" height="190" rx="8" fill="#FFFFFF" stroke="#0B57D0" stroke-width="1.5"/>
+  <rect x="276" y="102" width="215" height="30" rx="8" fill="#0B57D0"/>
+  <text x="292" y="122" font-size="12.5" font-weight="700" fill="#FFFFFF">1. Constraint Extractor</text>
+  <text x="292" y="152" font-size="11.5" font-weight="600" fill="#0F172A">Assumption &amp; Quantity Ledger</text>
+  <text x="292" y="172" font-size="11" fill="#526071">• Deliverables &amp; target paths</text>
+  <text x="292" y="190" font-size="11" fill="#526071">• Hard vs. soft predicates</text>
+  <text x="292" y="208" font-size="11" fill="#526071">• Canonical units &amp; modes</text>
+  <text x="292" y="226" font-size="11" fill="#526071">  (deltaT vs absT, psig/psia)</text>
+  <text x="292" y="248" font-size="11" font-weight="600" fill="#137333">Zero task-ID hardcoding</text>
+  <text x="292" y="266" font-size="10.5" fill="#526071">Verified by verify_truth.py</text>
+
+  <!-- Arrow 2 -->
+  <line x1="491" y1="196" x2="523" y2="196" stroke="#0B57D0" stroke-width="2"/>
+  <polygon points="523,191 533,196 523,201" fill="#0B57D0"/>
+
+  <!-- Phase 2 Verifier -->
+  <rect x="533" y="102" width="255" height="190" rx="8" fill="#FFFFFF" stroke="#137333" stroke-width="1.5"/>
+  <rect x="533" y="102" width="255" height="30" rx="8" fill="#137333"/>
+  <text x="549" y="122" font-size="12.5" font-weight="700" fill="#FFFFFF">2. Deterministic Verifier (0 LLM calls)</text>
+  <text x="549" y="152" font-size="11.5" font-weight="600" fill="#0F172A">Physical Invariants &amp; Closure</text>
+  <text x="549" y="172" font-size="11" fill="#526071">• [M, L, T, I, Theta] dimensional check</text>
+  <text x="549" y="190" font-size="11" fill="#526071">• Safe AST formula re-evaluation</text>
+  <text x="549" y="208" font-size="11" fill="#526071">• Statics, mass, energy, 3-ph power</text>
+  <text x="549" y="226" font-size="11" fill="#526071">• 3D AABB clearance &amp; clash check</text>
+  <text x="549" y="244" font-size="11" fill="#526071">• Signed margins + scale-slip hints</text>
+  <text x="549" y="266" font-size="11" font-weight="600" fill="#B06000">Missing var -&gt; UNKNOWN (never PASS)</text>
+
+  <!-- Arrow 3 -->
+  <line x1="788" y1="196" x2="820" y2="196" stroke="#137333" stroke-width="2"/>
+  <polygon points="820,191 830,196 820,201" fill="#137333"/>
+
+  <!-- Phase 3 Repair Gate -->
+  <rect x="830" y="102" width="246" height="190" rx="8" fill="#FFFFFF" stroke="#B06000" stroke-width="1.5"/>
+  <rect x="830" y="102" width="246" height="30" rx="8" fill="#B06000"/>
+  <text x="846" y="122" font-size="12.5" font-weight="700" fill="#FFFFFF">3. Bounded Targeted Repair</text>
+  <text x="846" y="152" font-size="11.5" font-weight="600" fill="#0F172A">Transactional Admission Gate</text>
+  <text x="846" y="172" font-size="11" fill="#526071">• Early stop if all_hard_passed</text>
+  <text x="846" y="190" font-size="11" fill="#526071">• Emit ConflictCertificate:</text>
+  <text x="846" y="206" font-size="11" fill="#526071">  fix violated step, preserve rest</text>
+  <text x="846" y="226" font-size="11" fill="#C5221F" font-weight="600">• Rollback if patch breaks pass</text>
+  <text x="846" y="246" font-size="11" fill="#526071">• Budget cap (max_calls / clock)</text>
+  <text x="846" y="268" font-size="11" font-weight="600" fill="#0B57D0">Emit verified deliverables + done</text>
+
+  <!-- Feedback Loop Arrow -->
+  <path d="M 953 292 L 953 336 L 383 336 L 383 298" fill="none" stroke="#B06000" stroke-width="2" stroke-dasharray="5 3"/>
+  <polygon points="378,302 383,292 388,302" fill="#B06000"/>
+  <rect x="520" y="322" width="320" height="24" rx="4" fill="#FEF7E0" stroke="#F5D67B"/>
+  <text x="680" y="338" text-anchor="middle" font-size="11" font-weight="600" fill="#7C4700">ConflictCertificate Repair Loop (max_repair_rounds = 3)</text>
+
+  <!-- Footer -->
+  <text x="44" y="382" font-size="11" fill="#526071">Official PLE Scoring: s = 0.4 * p + 0.6 * G * O'   |   Any broken hard constraint forces G = 0, capping item score at 0.40.</text>
+</svg>

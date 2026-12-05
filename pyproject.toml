@@ -1,0 +1,29 @@
+[project]
+name = "ple-checkable-harness"
+version = "0.1.0"
+description = "Checkable Agent Harness for Physical-Engineering's Last Exam: deterministic assumption extraction, dimensional/conservation/code verification, and transactional targeted repair."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "openai>=1.50.0",
+    "websockets>=15.0.1",
+    "pyyaml>=6.0",
+    "pydantic>=2.10",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.9",
+    "httpx>=0.28",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
