@@ -392,8 +392,8 @@ export const App: React.FC = () => {
                                 fontSize: 12,
                               }}
                             >
-                              <div style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
-                                <span className="mono" style={{ fontWeight: 600 }}>{f.predicate_id}</span>
+                              <div className="rail-predicate-head">
+                                <span className="mono rail-predicate-id">{f.predicate_id}</span>
                                 <span
                                   className={`badge ${
                                     f.status === "pass"
@@ -406,7 +406,7 @@ export const App: React.FC = () => {
                                   {f.hard_or_soft === "soft" && f.status !== "pass" ? "soft warn" : f.status}
                                 </span>
                               </div>
-                              <div style={{ fontSize: 11.5, color: "#526071", marginTop: 3 }} className="mono">
+                              <div className="mono rail-predicate-meta">
                                 exp: {f.expected} | obs: {f.observed}
                               </div>
                             </div>

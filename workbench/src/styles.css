@@ -199,6 +199,12 @@ body {
   align-items: start;
 }
 
+@media (max-width: 1360px) and (min-width: 981px) {
+  .workspace-grid {
+    grid-template-columns: minmax(0, 1fr) 340px;
+  }
+}
+
 .main-col {
   min-width: 0;
   overflow: hidden;
@@ -208,11 +214,38 @@ body {
 }
 
 .rail-col {
+  min-width: 0;
+  overflow: hidden;
   position: sticky;
   top: 68px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.rail-predicate-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rail-predicate-id {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-weight: 600;
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.rail-predicate-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .panel {
@@ -319,6 +352,45 @@ td {
   padding: 9px 12px;
   border-bottom: 1px solid var(--border-hairline);
   vertical-align: middle;
+}
+
+.findings-table {
+  width: 100%;
+  table-layout: fixed;
+  font-size: 12px;
+}
+
+.findings-table th,
+.findings-table td {
+  padding: 7px 6px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.findings-table th {
+  font-size: 11px;
+  white-space: normal;
+}
+
+.findings-table th:nth-child(1),
+.findings-table td:nth-child(1) { width: 22%; }
+.findings-table th:nth-child(2),
+.findings-table td:nth-child(2) { width: 7%; }
+.findings-table th:nth-child(3),
+.findings-table td:nth-child(3) { width: 13%; }
+.findings-table th:nth-child(4),
+.findings-table td:nth-child(4) { width: 11%; }
+.findings-table th:nth-child(5),
+.findings-table td:nth-child(5) { width: 19%; }
+.findings-table th:nth-child(6),
+.findings-table td:nth-child(6) { width: 18%; }
+.findings-table th:nth-child(7),
+.findings-table td:nth-child(7) { width: 10%; text-align: right; }
+
+.findings-table .badge {
+  padding: 1px 6px;
+  font-size: 10.5px;
+  white-space: nowrap;
 }
 
 tr.clickable-row {
@@ -454,6 +526,11 @@ tr.selected-row {
 
   .rail-col {
     position: static;
+  }
+
+  .findings-table {
+    min-width: 640px;
+    table-layout: auto;
   }
 
   .kpi-grid {

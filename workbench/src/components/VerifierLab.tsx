@@ -236,7 +236,7 @@ export const VerifierLab: React.FC<Props> = ({ suiteTasks }) => {
 
           {result && (
             <div className="table-wrap" style={{ borderTop: "1px solid #dce2ea", paddingTop: 12 }}>
-              <table>
+              <table className="findings-table">
                 <thead>
                   <tr>
                     <th>Predicate</th>
@@ -257,15 +257,25 @@ export const VerifierLab: React.FC<Props> = ({ suiteTasks }) => {
                       <td>
                         <span
                           className={`badge ${
-                            f.status === "pass" ? "badge-live" : f.status === "unknown" ? "badge-sim" : "badge-fail"
+                            f.status === "pass"
+                              ? "badge-live"
+                              : f.hard_or_soft === "soft" || f.status === "unknown"
+                              ? "badge-sim"
+                              : "badge-fail"
                           }`}
                         >
-                          {f.status}
+                          {f.hard_or_soft === "soft" && f.status !== "pass" ? "soft warn" : f.status}
                         </span>
                       </td>
                       <td className="mono">{f.expected}</td>
                       <td className="mono">{f.observed}</td>
-                      <td className="mono">{f.signed_margin !== null ? f.signed_margin.toFixed(4) : "—"}</td>
+                      <td className="mono">
+                        {f.signed_margin !== null
+                          ? Math.abs(f.signed_margin) >= 100
+                            ? f.signed_margin.toFixed(1)
+                            : f.signed_margin.toFixed(3)
+                          : "—"}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

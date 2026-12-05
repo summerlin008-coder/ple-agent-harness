@@ -11,6 +11,7 @@ export const TrajectoryReplay: React.FC<Props> = ({ report, selectedTask, onSele
   const [selectedArm, setSelectedArm] = useState<"checkable_harness" | "blind_retry" | "direct_answer">(
     "checkable_harness"
   );
+  const [predicateScope, setPredicateScope] = useState<"compact" | "all">("compact");
 
   const task = selectedTask ?? report.paired_tasks[0];
   if (!task) {
@@ -68,24 +69,50 @@ export const TrajectoryReplay: React.FC<Props> = ({ report, selectedTask, onSele
         </div>
 
         <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 12, fontSize: 12.5, alignItems: "center" }}>
-            <span className={`badge ${outcome.final_passed ? "badge-live" : "badge-fail"}`}>
-              {outcome.final_passed ? "HARD GATE PASS (G=1)" : "HARD GATE FAIL (G=0)"}
-            </span>
-            {outcome.repaired && <span className="badge badge-info">Repaired from initial failure</span>}
-            {outcome.broken && <span className="badge badge-fail">Regressed (broke working draft)</span>}
-            <span className="tabular" style={{ color: "#526071" }}>
-              Score: <strong>{outcome.official_score.toFixed(4)}</strong> | Calls: <strong>{outcome.calls_used}/{outcome.call_budget}</strong> |
-              Tokens: <strong>{outcome.total_tokens.toLocaleString()}</strong> | Cost: <strong>${outcome.estimated_cost_usd.toFixed(5)}</strong>
-            </span>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 12, fontSize: 12.5, alignItems: "center", justifyContent: "space-between" }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "center" }}>
+              <span className={`badge ${outcome.final_passed ? "badge-live" : "badge-fail"}`}>
+                {outcome.final_passed ? "HARD GATE PASS (G=1)" : "HARD GATE FAIL (G=0)"}
+              </span>
+              {outcome.repaired && <span className="badge badge-info">Repaired from initial failure</span>}
+              {outcome.broken && <span className="badge badge-fail">Regressed (broke working draft)</span>}
+              <span className="tabular" style={{ color: "#526071" }}>
+                Score: <strong>{outcome.official_score.toFixed(4)}</strong> | Calls: <strong>{outcome.calls_used}/{outcome.call_budget}</strong> |
+                Tokens: <strong>{outcome.total_tokens.toLocaleString()}</strong> | Cost: <strong>${outcome.estimated_cost_usd.toFixed(5)}</strong>
+              </span>
+            </div>
+            <div className="filter-bar" role="group" aria-label="Predicate display mode">
+              <button
+                type="button"
+                className={`chip ${predicateScope === "compact" ? "active" : ""}`}
+                onClick={() => setPredicateScope("compact")}
+              >
+                Failing &amp; Soft
+              </button>
+              <button
+                type="button"
+                className={`chip ${predicateScope === "all" ? "active" : ""}`}
+                onClick={() => setPredicateScope("all")}
+              >
+                All Predicates
+              </button>
+            </div>
           </div>
 
           {attempts.map((att) => {
             const ver = att.verification;
             const passed = ver?.all_hard_passed ?? false;
+            const compactMode =
+              predicateScope === "compact" && attempts.length > 1 && (ver?.conflicts.length ?? 0) > 0;
+            const visibleFindings = ver
+              ? compactMode
+                ? ver.findings.filter((f) => f.status !== "pass")
+                : ver.findings
+              : [];
             return (
               <div
                 key={att.attempt_index}
+                data-attempt={att.attempt_index}
                 style={{
                   border: "1px solid #dce2ea",
                   borderRadius: 8,
@@ -142,48 +169,59 @@ export const TrajectoryReplay: React.FC<Props> = ({ report, selectedTask, onSele
                 )}
 
                 {ver && (
-                  <div className="table-wrap">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>Predicate</th>
-                          <th>Step</th>
-                          <th>Category</th>
-                          <th>Status</th>
-                          <th>Expected</th>
-                          <th>Observed</th>
-                          <th>Margin</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {ver.findings.map((f) => (
-                          <tr key={`${att.attempt_index}-${f.predicate_id}`}>
-                            <td className="mono">{f.predicate_id}</td>
-                            <td className="mono">{f.step_id}</td>
-                            <td>{f.law_category}</td>
-                            <td>
-                              <span
-                                className={`badge ${
-                                  f.status === "pass"
-                                    ? "badge-live"
-                                    : f.status === "unknown"
-                                    ? "badge-sim"
-                                    : "badge-fail"
-                                }`}
-                              >
-                                {f.status}
-                              </span>
-                            </td>
-                            <td className="mono">{f.expected}</td>
-                            <td className="mono">{f.observed}</td>
-                            <td className="mono">
-                              {f.signed_margin !== null ? f.signed_margin.toFixed(4) : "—"}
-                            </td>
+                  <>
+                    {compactMode && (
+                      <div style={{ fontSize: 11.5, color: "#526071", marginBottom: 6 }}>
+                        Showing {visibleFindings.length} failing/soft predicates of {ver.findings.length} total (switch to All Predicates to expand passing checks).
+                      </div>
+                    )}
+                    <div className="table-wrap">
+                      <table className="findings-table">
+                        <thead>
+                          <tr>
+                            <th>Predicate</th>
+                            <th>Step</th>
+                            <th>Category</th>
+                            <th>Status</th>
+                            <th>Expected</th>
+                            <th>Observed</th>
+                            <th>Margin</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                        </thead>
+                        <tbody>
+                          {visibleFindings.map((f) => (
+                            <tr key={`${att.attempt_index}-${f.predicate_id}`}>
+                              <td className="mono">{f.predicate_id}</td>
+                              <td className="mono">{f.step_id}</td>
+                              <td>{f.law_category}</td>
+                              <td>
+                                <span
+                                  className={`badge ${
+                                    f.status === "pass"
+                                      ? "badge-live"
+                                      : f.hard_or_soft === "soft" || f.status === "unknown"
+                                      ? "badge-sim"
+                                      : "badge-fail"
+                                  }`}
+                                >
+                                  {f.hard_or_soft === "soft" && f.status !== "pass" ? "soft warn" : f.status}
+                                </span>
+                              </td>
+                              <td className="mono">{f.expected}</td>
+                              <td className="mono">{f.observed}</td>
+                              <td className="mono">
+                                {f.signed_margin !== null
+                                  ? Math.abs(f.signed_margin) >= 100
+                                    ? f.signed_margin.toFixed(1)
+                                    : f.signed_margin.toFixed(3)
+                                  : "—"}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
                 )}
               </div>
             );
