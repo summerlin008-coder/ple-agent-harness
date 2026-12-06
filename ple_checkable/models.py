@@ -80,6 +80,8 @@ class VerificationFinding(BaseModel):
     signed_margin: float | None = None  # Positive = slack inside safe bound; negative = violation magnitude
     normalized_residual: float = 0.0
     message: str
+    is_auxiliary: bool = False
+    dependent_variables: list[str] = Field(default_factory=list)
 
 
 class ConflictCertificate(BaseModel):
@@ -136,6 +138,10 @@ class AttemptRecord(BaseModel):
     patch_fields: list[str] = Field(default_factory=list)
     hard_passed_before: int = 0
     hard_passed_after: int = 0
+    parent_residual: float | None = None
+    candidate_residual: float | None = None
+    parent_worst_margin: float | None = None
+    candidate_worst_margin: float | None = None
     newly_failed_ids: list[str] = Field(default_factory=list)
     repaired_ids: list[str] = Field(default_factory=list)
     accepted: bool = True
@@ -145,6 +151,7 @@ class AttemptRecord(BaseModel):
     latency_sec: float = 0.0
     certificate: ConflictCertificate | None = None
     verification: VerificationReport | None = None
+    candidate: CandidateDraft | None = None
 
 
 class ArmTaskOutcome(BaseModel):
@@ -231,4 +238,5 @@ class EvaluationReport(BaseModel):
     arms: dict[str, ArmMetrics]
     paired_tasks: list[PairedTaskComparison]
     failure_taxonomy_counts: dict[str, int] = Field(default_factory=dict)
+    reproducibility: dict[str, Any] = Field(default_factory=dict)
     notes: list[str] = Field(default_factory=list)

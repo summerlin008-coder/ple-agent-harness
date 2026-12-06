@@ -76,3 +76,14 @@ def test_extract_candidate_draft_sanitizes_inline_arithmetic_in_json():
     assert abs(draft.design_variables["x_arm"] - 5.83) < 1e-6
     assert abs(draft.claims[0].inputs_used["x"] - 5.83) < 1e-6
 
+    # Parenthesized inline arithmetic must also parse safely
+    raw_paren = '{"design_variables": {"FS_slide": (0.55 * 2.4 * 10.7) / (2.87712 + 0.95904),}}'
+    draft2 = extract_candidate_draft(raw_paren)
+    assert abs(draft2.design_variables["FS_slide"] - (0.55 * 2.4 * 10.7) / (2.87712 + 0.95904)) < 1e-5
+
+    # Mixed numeric * quoted-identifier expression inside inputs_used (observed in live GPT runs)
+    raw_sym = '{"claims": [{"step_id": "S1", "variable": "M_r", "value": 13.2, "unit": "kip*ft", "inputs_used": {"x_arm": 0.55 * "B_ft"}}], "design_variables": {"B_ft": 10.7}}'
+    draft3 = extract_candidate_draft(raw_sym)
+    assert draft3.design_variables["B_ft"] == 10.7
+    assert draft3.design_variables["M_r"] == 13.2
+

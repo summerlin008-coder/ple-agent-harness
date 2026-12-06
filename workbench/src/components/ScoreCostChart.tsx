@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useRef } from "react";
 import type { EvaluationReport, PairedTaskComparison } from "../types";
 
 interface Props {
@@ -6,11 +6,26 @@ interface Props {
 }
 
 export const ScoreCostChart: React.FC<Props> = ({ report }) => {
+  const svgRef = useRef<SVGSVGElement | null>(null);
   const arms = [
     { key: "direct_answer", short: "Direct", color: "#64748b", pos: "bottom" as const },
     { key: "blind_retry", short: "Blind Retry", color: "#b06000", pos: "bottom" as const },
     { key: "checkable_harness", short: "Checkable", color: "#0b57d0", pos: "top" as const },
   ];
+
+  const handleExportSvg = () => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const xml = new XMLSerializer().serializeToString(svg);
+    const comment = `<!-- Provenance: ${report.provenance} | Model: ${report.model} | Checker: ${report.checker_version} | Created: ${report.created_utc} -->\n`;
+    const blob = new Blob([comment + xml], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `ple_frontier_${report.provenance.toLowerCase()}.svg`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   const metricsList = arms
     .map((a) => ({ ...a, m: report.arms[a.key] }))
@@ -53,12 +68,20 @@ export const ScoreCostChart: React.FC<Props> = ({ report }) => {
         <div className="panel-header">
           <div>
             <h3 className="panel-title">Score vs. Suite Cost Frontier</h3>
-            <p className="panel-subtitle">Official PLE formula s = 0.4p + 0.6GO&#39; (upper-left is optimal)</p>
+            <p className="panel-subtitle">Local PLE formula s = 0.4p + 0.6GO&#39; (upper-left is optimal)</p>
           </div>
-          <span className="badge badge-info tabular">n={report.paired_tasks.length} tasks</span>
+          <div style={{ display: "flex", gap: 6, alignItems: "center", flexShrink: 0 }}>
+            <span className="badge badge-info badge-compact tabular">n={report.paired_tasks.length} tasks</span>
+            <button type="button" className="chip" onClick={handleExportSvg} title="Download provenance-stamped SVG">
+              Export SVG
+            </button>
+          </div>
         </div>
         <div className="panel-body">
-          <svg viewBox={`0 0 ${w} ${h}`} style={{ width: "100%", height: "auto", display: "block" }}>
+          <svg ref={svgRef} viewBox={`0 0 ${w} ${h}`} style={{ width: "100%", height: "auto", display: "block" }}>
+            <text x={padL} y={14} fontSize={9} fill="#64748b">
+              Provenance: {report.provenance} · Model: {report.model} · Checker v{report.checker_version}
+            </text>
             <rect
               x={padL}
               y={padT}
@@ -67,7 +90,7 @@ export const ScoreCostChart: React.FC<Props> = ({ report }) => {
               fill="#e6f4ea"
               fillOpacity={0.45}
             />
-            <text x={padL + plotW * 0.56 - 8} y={padT + 14} textAnchor="end" fontSize={9.5} fontWeight={600} fill="#137333">
+            <text x={padL + plotW * 0.56 - 6} y={padT + 14} textAnchor="end" fontSize={9.5} fontWeight={600} fill="#137333">
               HIGH ACCURACY / LOW COST
             </text>
 
@@ -132,12 +155,12 @@ export const ScoreCostChart: React.FC<Props> = ({ report }) => {
               let ty = cy - 14;
               if (d.key === "direct_answer") {
                 anchor = "start";
-                tx = cx + 10;
-                ty = cy + 22;
+                tx = cx + 12;
+                ty = cy + 26;
               } else if (d.key === "checkable_harness") {
                 anchor = "start";
-                tx = cx + 12;
-                ty = cy + 4;
+                tx = cx + 14;
+                ty = cy + 16;
               } else if (d.key === "blind_retry") {
                 anchor = "end";
                 tx = Math.min(w - padR - 4, cx);

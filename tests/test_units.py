@@ -63,3 +63,28 @@ def test_scale_error_diagnostics():
     assert "sqrt(3)" in (detect_common_scale_error(270.63 * 1.73205, 270.63) or "")
     assert "radius vs diameter" in (detect_common_scale_error(36.0, 18.0) or "")
     assert "dim" not in format_dim(parse_unit("kips").dim)
+
+
+def test_case_sensitive_si_prefixes_and_strict_parser_guards():
+    assert math.isclose(convert_value(1.0, "MW", "W"), 1e6, rel_tol=1e-9)
+    assert math.isclose(convert_value(1.0, "mW", "W"), 1e-3, rel_tol=1e-9)
+    assert math.isclose(convert_value(1.0, "MHz", "Hz"), 1e6, rel_tol=1e-9)
+    assert math.isclose(convert_value(1.0, "MPa", "kPa"), 1000.0, rel_tol=1e-9)
+
+    for bad_unit in ("m/(s", "m/s ???", "m*/s", "()"):
+        with pytest.raises(UnitConversionError):
+            parse_unit(bad_unit)
+
+    # Mixed absolute vs delta temperature must fail unless temperature_mode is explicit
+    with pytest.raises(UnitConversionError):
+        convert_value(68.0, "degF", "deltaC")
+    with pytest.raises(UnitConversionError):
+        convert_value(68.0, "degF", "deltaC", temperature_mode="absolute")
+
+    # Case-sensitive unicode ohm prefixes: MΩ != mΩ
+    assert math.isclose(convert_value(1.0, "MΩ", "ohm"), 1e6, rel_tol=1e-9)
+    assert math.isclose(convert_value(1.0, "mΩ", "ohm"), 1e-3, rel_tol=1e-9)
+
+    # Earthwork bank vs compacted yards cannot convert 1:1 without shrink/swell
+    with pytest.raises(UnitConversionError):
+        convert_value(100.0, "BCY", "CCY")

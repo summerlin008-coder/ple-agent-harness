@@ -10,6 +10,8 @@ export interface VerificationFinding {
   signed_margin: number | null;
   normalized_residual: number;
   message: string;
+  is_auxiliary?: boolean;
+  dependent_variables?: string[];
 }
 
 export interface ConflictCertificate {
@@ -47,6 +49,10 @@ export interface AttemptRecord {
   patch_fields: string[];
   hard_passed_before: number;
   hard_passed_after: number;
+  parent_residual?: number | null;
+  candidate_residual?: number | null;
+  parent_worst_margin?: number | null;
+  candidate_worst_margin?: number | null;
   newly_failed_ids: string[];
   repaired_ids: string[];
   accepted: boolean;
@@ -130,6 +136,7 @@ export interface EvaluationReport {
   arms: Record<string, ArmMetrics>;
   paired_tasks: PairedTaskComparison[];
   failure_taxonomy_counts: Record<string, number>;
+  reproducibility?: Record<string, unknown>;
   notes: string[];
 }
 

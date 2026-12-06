@@ -18,6 +18,7 @@ from ple_checkable.dataset_connector import (
 )
 from ple_checkable.eval_engine import compute_ple_score
 from ple_checkable.extractor import extract_candidate_draft, extract_constraint_ledger
+from ple_checkable.harness_loop import extract_task_inputs
 from ple_checkable.verifier import build_conflict_certificate, verify_candidate
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -121,14 +122,10 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         candidate_payload = body.get("candidate") or {}
         draft = extract_candidate_draft(candidate_payload)
         preds = extract_constraint_ledger(task_spec)
-        task_inputs = {
-            "given": task_spec.get("given") or {},
-            "conservation_laws": task_spec.get("conservation_laws") or [],
-            "obstacles": task_spec.get("obstacles") or [],
-        }
+        task_inputs = extract_task_inputs(task_spec)
         report = verify_candidate(draft, preds, task_inputs)
         p_frac, hard_g, o_prime, score = compute_ple_score(report, draft, task_spec)
-        cert = build_conflict_certificate(1, report) if report.conflicts else None
+        cert = build_conflict_certificate(1, report, task_inputs=task_inputs) if report.conflicts else None
         self._send_json(
             {
                 "task_id": task_id,

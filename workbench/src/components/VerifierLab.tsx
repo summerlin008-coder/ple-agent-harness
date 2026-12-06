@@ -267,8 +267,8 @@ export const VerifierLab: React.FC<Props> = ({ suiteTasks }) => {
                           {f.hard_or_soft === "soft" && f.status !== "pass" ? "soft warn" : f.status}
                         </span>
                       </td>
-                      <td className="mono">{f.expected}</td>
-                      <td className="mono">{f.observed}</td>
+                      <td className="mono">{f.expected.replace(/`/g, "")}</td>
+                      <td className="mono">{f.observed.replace(/`/g, "")}</td>
                       <td className="mono">
                         {f.signed_margin !== null
                           ? Math.abs(f.signed_margin) >= 100

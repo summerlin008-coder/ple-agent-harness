@@ -76,7 +76,33 @@ export const App: React.FC = () => {
     );
   }, [activeReport, selectedTaskId]);
 
-  const selectedAttempt = selectedTask?.checkable_harness.attempts?.slice(-1)[0];
+  const selectedAttemptMatch = useMemo(() => {
+    const atts = selectedTask?.checkable_harness.attempts || [];
+    const targetHash = selectedTask?.checkable_harness.selected_candidate_hash;
+    if (!atts.length) return { attempt: undefined, mismatch: Boolean(selectedTask && targetHash) };
+    const exact = atts.find((a) => a.accepted && a.candidate_hash === targetHash);
+    if (exact) return { attempt: exact, mismatch: false };
+    return { attempt: undefined, mismatch: true };
+  }, [selectedTask]);
+  const selectedAttempt = selectedAttemptMatch.attempt;
+  const telemetryMismatch = selectedAttemptMatch.mismatch;
+  const allFindings = selectedAttempt?.verification?.findings || [];
+  const hardLedgerFindings = useMemo(() => {
+    const rank = (s: string) => (s === "fail" ? 0 : s === "unknown" ? 1 : 2);
+    return allFindings
+      .filter((f) => !f.is_auxiliary && !f.predicate_id.startsWith("FORMULA_"))
+      .slice()
+      .sort((a, b) => {
+        const hardA = a.hard_or_soft === "hard" ? 0 : 1;
+        const hardB = b.hard_or_soft === "hard" ? 0 : 1;
+        if (hardA !== hardB) return hardA - hardB;
+        return rank(a.status) - rank(b.status);
+      });
+  }, [allFindings]);
+  const auxFindings = useMemo(
+    () => allFindings.filter((f) => f.is_auxiliary || f.predicate_id.startsWith("FORMULA_")),
+    [allFindings]
+  );
 
   return (
     <div>
@@ -167,7 +193,14 @@ export const App: React.FC = () => {
               </span>
             </div>
             <span className="badge badge-sim">
-              Official HF Dev Set: {datasetStatus?.official_dev_set_accessible_now ? "Connected" : "Gated HTTP 401 (Requires HF_TOKEN)"}
+              Official HF Dev Set:{" "}
+              {datasetStatus?.official_dev_set_accessible_now
+                ? "Connected (29 Dev Tasks Ready)"
+                : datasetStatus?.hf_gated_eval_yaml_http_status === 401
+                ? "Gated HTTP 401 (Requires HF_TOKEN)"
+                : datasetStatus
+                ? `Unavailable (${datasetStatus.hf_gated_eval_yaml_http_status ?? "offline"})`
+                : "Probe Unavailable"}
             </span>
           </div>
         )}
@@ -261,11 +294,22 @@ export const App: React.FC = () => {
                         <tbody>
                           {filteredTasks.map((t) => {
                             const isSelected = t.task_id === selectedTask?.task_id;
+                            const lowObjPassed =
+                              t.checkable_harness.final_passed &&
+                              t.checkable_harness.objective_O_prime < 0.05;
                             return (
                               <tr
                                 key={t.task_id}
+                                tabIndex={0}
+                                aria-selected={isSelected}
                                 className={`clickable-row ${isSelected ? "selected-row" : ""}`}
                                 onClick={() => setSelectedTaskId(t.task_id)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    setSelectedTaskId(t.task_id);
+                                  }
+                                }}
                               >
                                 <td className="mono">{t.task_id}</td>
                                 <td style={{ textTransform: "capitalize" }}>{t.domain}</td>
@@ -292,16 +336,28 @@ export const App: React.FC = () => {
                                 <td>
                                   <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
                                     {t.checkable_harness.repaired && (
-                                      <span className="badge badge-live">Repaired</span>
+                                      <span className="badge badge-live">PASS · Repaired</span>
                                     )}
                                     {t.blind_regressed && (
                                       <span className="badge badge-fail">Blind Regressed</span>
                                     )}
-                                    {t.checkable_harness.final_passed && !t.checkable_harness.repaired && (
-                                      <span className="badge badge-info">1-Pass Verified</span>
+                                    {t.checkable_harness.final_passed &&
+                                      !t.checkable_harness.repaired &&
+                                      !lowObjPassed && (
+                                        <span className="badge badge-info">PASS · 1-Shot</span>
+                                      )}
+                                    {lowObjPassed && (
+                                      <span
+                                        className="badge badge-sim"
+                                        title="Hard gates passed (G=1), but candidate picked a naive objective (O' < 0.05)."
+                                      >
+                                        G=1 · O&#39;={t.checkable_harness.objective_O_prime.toFixed(2)}
+                                      </span>
                                     )}
                                     {!t.checkable_harness.final_passed && (
-                                      <span className="badge badge-sim">{t.checkable_harness.failure_mode}</span>
+                                      <span className="badge badge-sim">
+                                        FAIL · {t.checkable_harness.failure_mode}
+                                      </span>
                                     )}
                                   </div>
                                 </td>
@@ -364,25 +420,57 @@ export const App: React.FC = () => {
                         className="tabular"
                       >
                         <div>
-                          <div style={{ fontSize: 11, color: "#526071" }}>Harness Score s</div>
+                          <div style={{ fontSize: 11, color: "#526071" }}>Local Score s</div>
                           <div style={{ fontSize: 18, fontWeight: 700, color: "#0b57d0" }}>
                             {selectedTask.checkable_harness.official_score.toFixed(4)}
                           </div>
                         </div>
                         <div>
-                          <div style={{ fontSize: 11, color: "#526071" }}>Hard Gate / p</div>
-                          <div style={{ fontSize: 18, fontWeight: 700 }}>
-                            G={selectedTask.checkable_harness.hard_gate_G} ({selectedTask.checkable_harness.p_fraction.toFixed(2)})
+                          <div style={{ fontSize: 11, color: "#526071" }}>G / p / O&#39;</div>
+                          <div style={{ fontSize: 15, fontWeight: 700 }}>
+                            G={selectedTask.checkable_harness.hard_gate_G} · p={selectedTask.checkable_harness.p_fraction.toFixed(2)} · O&#39;={selectedTask.checkable_harness.objective_O_prime.toFixed(2)}
                           </div>
                         </div>
                       </div>
 
+                      {selectedTask.checkable_harness.hard_gate_G === 1 &&
+                        selectedTask.checkable_harness.objective_O_prime < 0.05 && (
+                          <div
+                            style={{
+                              background: "#fef7e0",
+                              border: "1px solid #f5d67b",
+                              borderRadius: 6,
+                              padding: "7px 9px",
+                              fontSize: 11.5,
+                              color: "#7c4700",
+                            }}
+                          >
+                            All hard constraints pass (G=1), but objective O&#39;=0.00 reflects a naive sizing baseline; score reflects s = 0.4p + 0.6G·O&#39;.
+                          </div>
+                        )}
+
                       <div>
                         <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
-                          Final Attempt Predicates ({selectedTask.checkable_harness.calls_used} calls)
+                          Checkable Harness Incumbent Ledger (Attempt {selectedAttempt?.attempt_index ?? "—"} of {selectedTask.checkable_harness.calls_used} calls)
                         </div>
+                        {telemetryMismatch && (
+                          <div
+                            style={{
+                              background: "#fce8e6",
+                              border: "1px solid #f2b8b5",
+                              borderRadius: 6,
+                              padding: "8px 10px",
+                              fontSize: 11.5,
+                              color: "#c5221f",
+                              marginBottom: 8,
+                            }}
+                          >
+                            Telemetry inconsistency: retained candidate hash{" "}
+                            <span className="mono">{selectedTask.checkable_harness.selected_candidate_hash}</span> was not found among accepted attempts.
+                          </div>
+                        )}
                         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                          {(selectedAttempt?.verification?.findings || []).map((f) => (
+                          {hardLedgerFindings.map((f) => (
                             <div
                               key={f.predicate_id}
                               style={{
@@ -403,14 +491,48 @@ export const App: React.FC = () => {
                                       : "badge-fail"
                                   }`}
                                 >
-                                  {f.hard_or_soft === "soft" && f.status !== "pass" ? "soft warn" : f.status}
+                                  {f.hard_or_soft === "soft" && f.status !== "pass" ? "soft warn" : f.status.toUpperCase()}
                                 </span>
                               </div>
                               <div className="mono rail-predicate-meta">
-                                exp: {f.expected} | obs: {f.observed}
+                                exp: {f.expected.replace(/`/g, "")} | obs: {f.observed.replace(/`/g, "")}
                               </div>
                             </div>
                           ))}
+
+                          {auxFindings.length > 0 && (
+                            <>
+                              <div className="inspector-section-label">
+                                Auxiliary Formula Diagnostics ({auxFindings.length}, outside p)
+                              </div>
+                              {auxFindings.map((f) => (
+                                <div
+                                  key={f.predicate_id}
+                                  style={{
+                                    border: "1px dashed #dce2ea",
+                                    borderRadius: 6,
+                                    padding: "6px 8px",
+                                    fontSize: 11.5,
+                                    background: "#f8fafc",
+                                  }}
+                                >
+                                  <div className="rail-predicate-head">
+                                    <span className="mono rail-predicate-id">{f.predicate_id}</span>
+                                    <span
+                                      className={`badge ${
+                                        f.status === "pass" ? "badge-live" : "badge-sim"
+                                      }`}
+                                    >
+                                      {f.status === "pass" ? "PASS" : "SOFT WARN"}
+                                    </span>
+                                  </div>
+                                  <div className="mono rail-predicate-meta">
+                                    exp: {f.expected.replace(/`/g, "")} | obs: {f.observed.replace(/`/g, "")}
+                                  </div>
+                                </div>
+                              ))}
+                            </>
+                          )}
                         </div>
                       </div>
 
@@ -448,6 +570,11 @@ export const App: React.FC = () => {
                     <div>
                       Kaggle Deadline: <strong style={{ color: "#0f172a" }}>2027-01-05 23:59 UTC</strong> ($400k pool)
                     </div>
+                    {activeReport && (
+                      <div className="mono" style={{ fontSize: 11, borderTop: "1px solid #dce2ea", paddingTop: 6, marginTop: 2 }}>
+                        Checker v{activeReport.checker_version} · Local suite: {activeReport.paired_tasks.length}/16 · Official evaluated: 0/29
+                      </div>
+                    )}
                   </div>
                 </div>
               )}

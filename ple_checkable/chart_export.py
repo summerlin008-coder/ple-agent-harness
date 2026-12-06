@@ -130,7 +130,7 @@ def render_score_vs_cost_svg(report: dict[str, Any]) -> str:
     for lbl, m, col in rows:
         cx, cy = xp(m["total_cost_usd"]), yp(m["mean_score"])
         if "Checkable" in lbl:
-            anchor, tx, ty = "start", cx + 16, cy + 5
+            anchor, tx, ty = "start", cx + 16, cy + 20
         elif "Direct" in lbl:
             anchor, tx, ty = "start", cx + 12, cy + 28
         else:
@@ -148,10 +148,10 @@ def render_score_vs_cost_svg(report: dict[str, Any]) -> str:
     return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
   <rect width="{w}" height="{h}" fill="#F7F8FA"/>
   <rect x="16" y="14" width="{w - 32}" height="{h - 28}" rx="10" fill="#FFFFFF" stroke="#DCE2EA" stroke-width="1.5"/>
-  <text x="40" y="44" font-size="17" font-weight="700" fill="#0F172A">Figure 2. Paired Score vs. Cost Frontier ({model}, n={n_tasks} tasks)</text>
-  <text x="40" y="64" font-size="12" fill="#526071">Provenance: {prov} | Dataset: {html.escape(str(report.get("dataset_label", "")))}</text>
+  <text x="40" y="44" font-size="17" font-weight="700" fill="#0F172A">Figure 2. Paired Score vs. Cost Frontier ({model}, n={n_tasks} local tasks)</text>
+  <text x="40" y="64" font-size="12" fill="#526071">Provenance: {prov} | Checker v{html.escape(str(report.get("checker_version", "0.5.0")))} | Official Dev Set: 0/29 (Gated HTTP 401)</text>
   <rect x="{pad_l}" y="{pad_t}" width="{pw * 0.62:.1f}" height="{ph * 0.45:.1f}" fill="#E6F4EA" fill-opacity="0.45"/>
-  <text x="{pad_l + pw * 0.62 - 10:.1f}" y="{pad_t + 18}" text-anchor="end" font-size="10.5" font-weight="700" fill="#137333">EFFICIENT FRONTIER (HIGH SCORE / LOWER COST)</text>
+  <text x="{pad_l + 10:.1f}" y="{pad_t + 16}" text-anchor="start" font-size="10.5" font-weight="700" fill="#137333">EFFICIENT FRONTIER (HIGH SCORE / LOWER COST)</text>
   {''.join(grid_lines)}
   {''.join(x_ticks)}
   <line x1="{pad_l}" y1="{pad_t}" x2="{pad_l}" y2="{h - pad_b}" stroke="#94A3B8" stroke-width="1.2"/>
@@ -205,7 +205,7 @@ def render_ablation_breakdown_svg(report: dict[str, Any]) -> str:
   <rect width="{w}" height="{h}" fill="#F7F8FA"/>
   <rect x="16" y="14" width="{w - 32}" height="{h - 28}" rx="10" fill="#FFFFFF" stroke="#DCE2EA" stroke-width="1.5"/>
   <text x="42" y="44" font-size="17" font-weight="700" fill="#0F172A">Figure 3. Paired Ablation: Solved, Repaired &amp; Regressed Counts ({model})</text>
-  <text x="42" y="64" font-size="12" fill="#526071">Provenance: {prov} | Budget parity: max_calls = {report.get("call_budget", 4)} across Blind Retry and Checkable Harness</text>
+  <text x="42" y="64" font-size="12" fill="#526071">Provenance: {prov} | Forked Call-1, max_calls = {report.get("call_budget", 4)} | Official Dev: 0/29 (401)</text>
   {''.join(bars_svg)}
   <text x="42" y="382" font-size="11.5" fill="#526071">Key Insight: Deterministic ConflictCertificate + strict non-regression rollback eliminates repair-induced regressions while rescuing initial unit/boundary errors.</text>
 </svg>"""

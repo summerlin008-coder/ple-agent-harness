@@ -26,7 +26,7 @@ from ple_checkable.units import (
     parse_unit,
 )
 
-CHECKER_VERSION = "0.1.0"
+CHECKER_VERSION = "0.6.0"
 
 _SAFE_BINOPS = {
     ast.Add: operator.add,
@@ -55,22 +55,46 @@ _SAFE_FUNCS = {
     "floor": math.floor,
     "pi": math.pi,
 }
+_BUILTINS = {"pi", "e", *(_SAFE_FUNCS.keys())}
+
+
+def _normalize_formula_expr(expr: str) -> str:
+    if ";" in expr:
+        expr = expr.split(";")[-1]
+    if "=" in expr and "==" not in expr and "<=" not in expr and ">=" not in expr:
+        expr = expr.split("=")[-1]
+    return expr.strip().replace("^", "**").replace("'", "_prime")
+
+
+def extract_formula_symbols(expr: str) -> set[str]:
+    """Extracts identifier symbols referenced by an algebraic formula safely via AST."""
+    if not expr or not expr.strip():
+        return set()
+    syms: set[str] = set()
+    parts = [p.strip() for p in expr.split(";") if p.strip()]
+    for part in parts:
+        segs = part.split("=") if ("=" in part and "==" not in part and "<=" not in part and ">=" not in part) else [part]
+        for seg in segs:
+            norm = seg.strip().replace("^", "**").replace("'", "_prime")
+            if not norm:
+                continue
+            try:
+                tree = ast.parse(norm, mode="eval")
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name) and node.id not in _BUILTINS:
+                    syms.add(node.id)
+    return syms
 
 
 def safe_eval_formula(expr: str, env: dict[str, float]) -> float:
     """Safely evaluates an algebraic formula AST using only numerical inputs and math ops."""
     if not expr or not expr.strip():
         raise ValueError("Empty formula expression")
-    # Take the last semicolon-separated clause if LLM emitted chained steps
-    if ";" in expr:
-        expr = expr.split(";")[-1]
-    # Support `lhs = rhs` by evaluating rhs
-    if "=" in expr and "==" not in expr and "<=" not in expr and ">=" not in expr:
-        expr = expr.split("=")[-1]
-    # Normalize engineering prime notation (e.g. f_c' -> f_c_prime) and power operator
-    expr = expr.strip().replace("^", "**").replace("'", "_prime")
+    norm = _normalize_formula_expr(expr)
     try:
-        tree = ast.parse(expr, mode="eval")
+        tree = ast.parse(norm, mode="eval")
     except SyntaxError as exc:
         raise ValueError(f"Invalid formula syntax: {exc.msg}") from exc
     return float(_eval_ast(tree.body, env))
@@ -78,10 +102,16 @@ def safe_eval_formula(expr: str, env: dict[str, float]) -> float:
 
 def _eval_ast(node: ast.AST, env: dict[str, float]) -> float:
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-        return float(node.value)
+        val = float(node.value)
+        if not math.isfinite(val):
+            raise ValueError("Non-finite constant in formula")
+        return val
     if isinstance(node, ast.Name):
         if node.id in env:
-            return float(env[node.id])
+            val = float(env[node.id])
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite symbol in formula: {node.id}")
+            return val
         if node.id == "pi":
             return math.pi
         if node.id == "e":
@@ -94,13 +124,19 @@ def _eval_ast(node: ast.AST, env: dict[str, float]) -> float:
         right = _eval_ast(node.right, env)
         if isinstance(node.op, ast.Div) and right == 0:
             raise ValueError("Division by zero in formula")
-        return float(_SAFE_BINOPS[type(node.op)](left, right))
+        res = float(_SAFE_BINOPS[type(node.op)](left, right))
+        if not math.isfinite(res):
+            raise ValueError("Non-finite intermediate in formula")
+        return res
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
         fname = node.func.id
         if fname not in _SAFE_FUNCS or not callable(_SAFE_FUNCS[fname]):
             raise ValueError(f"Unsupported function call: {fname}")
         args = [_eval_ast(a, env) for a in node.args]
-        return float(_SAFE_FUNCS[fname](*args))
+        res = float(_SAFE_FUNCS[fname](*args))
+        if not math.isfinite(res):
+            raise ValueError(f"Non-finite function result in {fname}")
+        return res
     raise ValueError(f"Disallowed AST node in formula: {type(node).__name__}")
 
 
@@ -117,44 +153,310 @@ def hash_candidate(draft: CandidateDraft) -> str:
     return hashlib.sha256(encoded).hexdigest()[:12]
 
 
+def _given_numeric_map(task_inputs: dict[str, Any]) -> dict[str, tuple[float, str]]:
+    """Extracts authoritative, immutable numeric task givens and constants."""
+    givens: dict[str, tuple[float, str]] = {}
+    for bucket in ("known_constants", "given"):
+        raw_map = task_inputs.get(bucket) or {}
+        if not isinstance(raw_map, dict):
+            continue
+        for k, v in raw_map.items():
+            if isinstance(v, dict) and isinstance(v.get("value"), (int, float)) and not isinstance(v.get("value"), bool):
+                givens[str(k)] = (float(v["value"]), str(v.get("unit") or ""))
+            elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                givens[str(k)] = (float(v), "")
+    return givens
+
+
+def _resolve_raw_quantity(
+    var_name: str,
+    draft: CandidateDraft,
+    claim_by_var: dict[str, QuantityClaim],
+    givens: dict[str, tuple[float, str]],
+) -> tuple[float | None, str, str, str, str, str]:
+    """Unified value+unit resolver across immutable givens, design_variables, claims, and final_answer.
+
+    Returns `(value, unit, step_id, temperature_mode, pressure_mode, source_kind)`.
+    """
+    claim = claim_by_var.get(var_name)
+    if var_name in givens:
+        gval, gunit = givens[var_name]
+        return gval, gunit, "GIVEN", "unspecified", "unspecified", "given"
+
+    if var_name in draft.design_variables:
+        v = draft.design_variables[var_name]
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            unit = str(
+                draft.design_variables.get(f"{var_name}_unit")
+                or (claim.unit if claim is not None else "")
+            )
+            step_id = claim.step_id if claim is not None else "DESIGN"
+            tmode = claim.temperature_mode if claim is not None else "unspecified"
+            pmode = claim.pressure_mode if claim is not None else "unspecified"
+            return float(v), unit, step_id, tmode, pmode, "design"
+
+    if claim is not None and claim.value is not None:
+        return (
+            float(claim.value),
+            claim.unit,
+            claim.step_id,
+            claim.temperature_mode,
+            claim.pressure_mode,
+            "claim",
+        )
+
+    if var_name in draft.final_answer:
+        fa = draft.final_answer[var_name]
+        if isinstance(fa, dict) and isinstance(fa.get("value"), (int, float)) and not isinstance(fa.get("value"), bool):
+            return (
+                float(fa["value"]),
+                str(fa.get("unit") or ""),
+                "FINAL",
+                str(fa.get("temperature_mode") or "unspecified"),
+                str(fa.get("pressure_mode") or "unspecified"),
+                "final_answer",
+            )
+        if isinstance(fa, (int, float)) and not isinstance(fa, bool):
+            return float(fa), "", "FINAL", "unspecified", "unspecified", "final_answer"
+
+    return None, "", "DESIGN", "unspecified", "unspecified", "missing"
+
+
+def resolve_quantity_in_unit(
+    var_name: str,
+    target_unit: str,
+    draft: CandidateDraft,
+    claim_by_var: dict[str, QuantityClaim],
+    givens: dict[str, tuple[float, str]],
+    *,
+    require_explicit_unit: bool = False,
+    fallback_src_unit: str = "",
+) -> tuple[float | None, str, str | None, str]:
+    """Resolves `var_name` and converts into `target_unit` via ONE canonical path.
+
+    Returns `(converted_value, step_id, error_message, resolved_source_unit)`.
+    """
+    raw_val, src_unit, step_id, temp_mode, press_mode, source_kind = _resolve_raw_quantity(
+        var_name, draft, claim_by_var, givens
+    )
+    if not src_unit and fallback_src_unit and source_kind != "given":
+        src_unit = fallback_src_unit
+    if raw_val is None or not math.isfinite(raw_val):
+        return None, step_id, f"Missing or non-finite value for `{var_name}`", ""
+
+    if target_unit:
+        try:
+            target_def = parse_unit(target_unit)
+        except UnitConversionError as exc:
+            return None, step_id, str(exc), src_unit
+        if source_kind != "given" and require_explicit_unit and target_def.dim != (0, 0, 0, 0, 0) and not src_unit:
+            return (
+                None,
+                step_id,
+                f"Explicit unit required for dimensional `{var_name}` from {source_kind} (expected {target_unit})",
+                "",
+            )
+        eff_src = src_unit or target_unit
+        try:
+            parse_unit(eff_src)
+        except UnitConversionError as exc:
+            return None, step_id, str(exc), eff_src
+        if eff_src != target_unit or temp_mode != "unspecified" or press_mode != "unspecified":
+            try:
+                converted = convert_value(
+                    raw_val,
+                    eff_src,
+                    target_unit,
+                    temperature_mode=temp_mode,
+                    pressure_mode=press_mode,
+                )
+                return converted, step_id, None, target_unit
+            except UnitConversionError as exc:
+                return None, step_id, str(exc), eff_src
+        return raw_val, step_id, None, eff_src
+
+    if src_unit:
+        try:
+            parse_unit(src_unit)
+        except UnitConversionError as exc:
+            return None, step_id, str(exc), src_unit
+    return raw_val, step_id, None, src_unit
+
+
+def _check_immutable_givens(
+    draft: CandidateDraft,
+    claim_by_var: dict[str, QuantityClaim],
+    givens: dict[str, tuple[float, str]],
+) -> list[VerificationFinding]:
+    """Rejects candidate mutations (design_variables, claims, or final_answer) of immutable givens."""
+    findings: list[VerificationFinding] = []
+    for k, (gval, gunit) in givens.items():
+        claim = claim_by_var.get(k)
+        cand_samples: list[tuple[float, str, str, str, str]] = []
+        if k in draft.design_variables:
+            dv = draft.design_variables[k]
+            if isinstance(dv, (int, float)) and not isinstance(dv, bool):
+                dunit = str(
+                    draft.design_variables.get(f"{k}_unit")
+                    or (claim.unit if claim is not None else "")
+                )
+                cand_samples.append((
+                    float(dv),
+                    dunit,
+                    claim.step_id if claim is not None else "DESIGN",
+                    claim.temperature_mode if claim is not None else "unspecified",
+                    claim.pressure_mode if claim is not None else "unspecified",
+                ))
+        if claim is not None and claim.value is not None:
+            cand_samples.append((
+                float(claim.value),
+                claim.unit,
+                claim.step_id,
+                claim.temperature_mode,
+                claim.pressure_mode,
+            ))
+        if k in draft.final_answer:
+            fa = draft.final_answer[k]
+            if isinstance(fa, dict) and isinstance(fa.get("value"), (int, float)) and not isinstance(fa.get("value"), bool):
+                cand_samples.append((
+                    float(fa["value"]),
+                    str(fa.get("unit") or ""),
+                    "FINAL",
+                    str(fa.get("temperature_mode") or "unspecified"),
+                    str(fa.get("pressure_mode") or "unspecified"),
+                ))
+            elif isinstance(fa, (int, float)) and not isinstance(fa, bool):
+                cand_samples.append((float(fa), "", "FINAL", "unspecified", "unspecified"))
+
+        for raw_cval, cand_unit, step_id, tmode, pmode in cand_samples:
+            if not math.isfinite(raw_cval):
+                findings.append(
+                    VerificationFinding(
+                        predicate_id=f"IMMUTABLE_GIVEN_{k}",
+                        step_id=step_id,
+                        law_category="boundary",
+                        hard_or_soft="hard",
+                        status=HardGateStatus.FAIL,
+                        expected=f"{gval:.6g} {gunit}".strip(),
+                        observed="non-finite value",
+                        unit=gunit,
+                        signed_margin=-1.0,
+                        normalized_residual=2.0,
+                        message=f"Candidate emitted non-finite value for immutable given `{k}`.",
+                        dependent_variables=[k],
+                    )
+                )
+                break
+            cval = raw_cval
+            if gunit and cand_unit:
+                try:
+                    cval = convert_value(
+                        raw_cval, cand_unit, gunit, temperature_mode=tmode, pressure_mode=pmode
+                    )
+                except UnitConversionError as exc:
+                    findings.append(
+                        VerificationFinding(
+                            predicate_id=f"IMMUTABLE_GIVEN_{k}",
+                            step_id=step_id,
+                            law_category="convention",
+                            hard_or_soft="hard",
+                            status=HardGateStatus.FAIL,
+                            expected=f"{gval:.6g} {gunit}".strip(),
+                            observed=f"{raw_cval:.6g} {cand_unit} ({exc})",
+                            unit=gunit,
+                            signed_margin=-1.0,
+                            normalized_residual=2.0,
+                            message=f"Candidate altered unit of immutable given `{k}`: {exc}",
+                            dependent_variables=[k],
+                        )
+                    )
+                    break
+            scale = max(abs(gval), 1e-6)
+            rel_err = abs(cval - gval) / scale
+            if rel_err > 1e-4:
+                findings.append(
+                    VerificationFinding(
+                        predicate_id=f"IMMUTABLE_GIVEN_{k}",
+                        step_id=step_id,
+                        law_category="boundary",
+                        hard_or_soft="hard",
+                        status=HardGateStatus.FAIL,
+                        expected=f"{gval:.6g} {gunit}".strip(),
+                        observed=f"{raw_cval:.6g} {cand_unit or gunit}".strip(),
+                        unit=gunit,
+                        signed_margin=-rel_err,
+                        normalized_residual=min(2.0 + rel_err, 10.0),
+                        message=(
+                            f"Immutable task given `{k}` cannot be overwritten by candidate "
+                            f"(expected {gval:.6g} {gunit}, candidate emitted {raw_cval:.6g} {cand_unit or gunit})."
+                        ),
+                        dependent_variables=[k],
+                    )
+                )
+                break
+    return findings
+
+
 def verify_candidate(
     draft: CandidateDraft,
     predicates: list[ConstraintPredicate],
     task_inputs: dict[str, Any] | None = None,
 ) -> VerificationReport:
-    """Deterministically verifies a `CandidateDraft` against physical laws and `predicates`.
+    """Deterministically verifies a `CandidateDraft` against immutable givens, laws, and predicates.
 
-    Checks:
-      1. Formula self-consistency (claimed arithmetic vs independent AST re-evaluation).
-      2. Physical conservation laws declared in `task_inputs['conservation_laws']`.
-      3. Task-agnostic predicates (unit compatibility, bounds, geometry/AABB clash, deliverables).
-    Unsupported or missing-variable predicates are marked `UNKNOWN` (never silently `PASS`).
+    Scored fraction `p` and hard gate `G` are computed strictly over the frozen task ledger
+    (immutable given checks, declared conservation laws, and extracted task predicates),
+    keeping auxiliary `FORMULA_*` self-consistency diagnostics invariant to commentary changes.
     """
     task_inputs = task_inputs or {}
     findings: list[VerificationFinding] = []
     claim_by_var: dict[str, QuantityClaim] = {c.variable: c for c in draft.claims}
+    givens = _given_numeric_map(task_inputs)
+    pred_units = {p.quantity: p.unit for p in predicates if p.unit}
 
-    # 1. Check self-consistency of every claimed formula against claimed inputs
-    #    Keep as soft diagnostic if authoritative task conservation_laws already exist for the task,
-    #    so shorthand LLM formula strings never falsely veto a fully compliant numerical design.
-    has_task_laws = bool(task_inputs.get("conservation_laws"))
+    # 1. Immutable given integrity check (prevents candidate from altering assigned loads/params)
+    given_violations = _check_immutable_givens(draft, claim_by_var, givens)
+    findings.extend(given_violations)
+
+    # 2. Check universal physics conservation / balance laws declared on task_inputs
+    for law_idx, law in enumerate(task_inputs.get("conservation_laws") or []):
+        findings.append(
+            _check_conservation_law(law_idx, law, draft, claim_by_var, task_inputs, givens, pred_units)
+        )
+
+    # 3. Check all frozen task predicates
+    for pred in predicates:
+        findings.append(_evaluate_predicate(pred, draft, claim_by_var, task_inputs, givens, pred_units))
+
+    # 4. Auxiliary self-consistency of claimed formulas (excluded from frozen task ledger denominator)
+    has_task_ledger = bool(predicates or (task_inputs.get("conservation_laws") or []))
     for claim in draft.claims:
-        if claim.formula and claim.value is not None and claim.inputs_used:
+        if claim.formula and claim.value is not None:
             f_finding = _check_claim_formula(
-                claim, task_inputs, hard_when_discrepant=(not has_task_laws)
+                claim,
+                draft,
+                task_inputs,
+                givens,
+                hard_when_discrepant=(not has_task_ledger),
+                is_auxiliary=has_task_ledger,
             )
             if f_finding is not None:
                 findings.append(f_finding)
 
-    # 2. Check universal physics conservation / balance laws declared on task_inputs
-    for law_idx, law in enumerate(task_inputs.get("conservation_laws") or []):
-        findings.append(_check_conservation_law(law_idx, law, draft, claim_by_var, task_inputs))
+    # Freeze denominator strictly to task-defined predicates + conservation laws (never drop soft UNKNOWNs
+    # or alter denominator size on tampering; given violations fail hard_gate_G separately).
+    task_ledger = (
+        [
+            f
+            for f in findings
+            if not f.is_auxiliary and not f.predicate_id.startswith("IMMUTABLE_GIVEN_")
+        ]
+        if has_task_ledger
+        else list(findings)
+    )
+    scored_findings = task_ledger
 
-    # 3. Check all extracted predicates
-    for pred in predicates:
-        findings.append(_evaluate_predicate(pred, draft, claim_by_var, task_inputs))
-
-    hard_findings = [f for f in findings if f.hard_or_soft == "hard"]
+    hard_findings = [f for f in scored_findings if f.hard_or_soft == "hard"]
     soft_findings = [f for f in findings if f.hard_or_soft == "soft"]
 
     hard_passed = sum(1 for f in hard_findings if f.status == HardGateStatus.PASS)
@@ -164,26 +466,51 @@ def verify_candidate(
     soft_total = len(soft_findings)
     unknown_count = hard_unknown
 
-    conflicts = [
-        f
-        for f in findings
-        if (f.hard_or_soft == "hard" and f.status != HardGateStatus.PASS)
-        or (f.hard_or_soft == "soft" and f.status == HardGateStatus.FAIL)
-    ]
-    hard_conflicts = [f for f in conflicts if f.hard_or_soft == "hard"]
+    hard_conflicts = list(given_violations) + [f for f in hard_findings if f.status != HardGateStatus.PASS]
     total_residual = sum(f.normalized_residual for f in hard_conflicts)
 
-    # Fraction p of all evaluated constraints met (PLE formula s = 0.4*p + 0.6*G*O')
-    evaluated = [f for f in findings if not (f.hard_or_soft == "soft" and f.status == HardGateStatus.UNKNOWN)]
+    # Include ALL task-ledger predicates (even soft UNKNOWN) so omitting a soft quantity never inflates p
+    evaluated = list(scored_findings)
     total_constraints = len(evaluated)
     total_passed = sum(1 for f in evaluated if f.status == HardGateStatus.PASS)
     p_frac = (total_passed / total_constraints) if total_constraints > 0 else 0.0
-    all_hard = hard_total > 0 and hard_passed == hard_total and hard_unknown == 0
+    all_hard = (not given_violations) and hard_total > 0 and hard_passed == hard_total and hard_unknown == 0
     hard_gate_g = 1 if all_hard else 0
 
-    violated_steps = sorted({f.step_id for f in hard_conflicts if f.step_id})
-    all_steps = {c.step_id for c in draft.claims} | {f.step_id for f in findings if f.step_id}
-    preserved_steps = sorted(s for s in all_steps if s and s not in violated_steps)
+    # Build coupled dependency closure across conservation laws & predicates so coupled steps
+    # (e.g. I_x and delta_in in LAW_DELTA, or routing coordinate steps on C_CLASH) are not frozen.
+    coupled_vars = expand_coupled_variables(hard_conflicts, predicates, task_inputs)
+    has_clash_conflict = any(f.law_category == "clash" for f in hard_conflicts)
+    clash_units = {f.unit for f in hard_conflicts if f.law_category == "clash" and f.unit}
+
+    violated_steps = sorted(
+        {f.step_id for f in hard_conflicts if f.step_id}
+        | {
+            c.step_id
+            for c in draft.claims
+            if c.step_id
+            and (
+                c.variable in coupled_vars
+                or (has_clash_conflict and c.unit in clash_units)
+            )
+        }
+    )
+
+    step_has_hard_pass = {f.step_id for f in hard_findings if f.step_id and f.status == HardGateStatus.PASS}
+    step_has_any_fail = {
+        f.step_id for f in findings if f.step_id and f.status != HardGateStatus.PASS
+    }
+    generic_buckets = {"DESIGN", "GENERAL", "CLOSURE"}
+    candidate_steps = step_has_hard_pass | {c.step_id for c in draft.claims if c.step_id}
+    preserved_steps = sorted(
+        s
+        for s in candidate_steps
+        if s
+        and s not in generic_buckets
+        and s not in violated_steps
+        and s not in step_has_any_fail
+        and (s in step_has_hard_pass or s in {c.step_id for c in draft.claims})
+    )
 
     return VerificationReport(
         candidate_hash=hash_candidate(draft),
@@ -203,24 +530,83 @@ def verify_candidate(
     )
 
 
+def expand_coupled_variables(
+    findings_subset: list[VerificationFinding],
+    predicates: list[ConstraintPredicate],
+    task_inputs: dict[str, Any],
+) -> set[str]:
+    """Finds all variables coupled to `findings_subset` via conservation laws or dynamic targets."""
+    adj: dict[str, set[str]] = {}
+
+    def _link(vars_set: set[str]) -> None:
+        cleaned = {v for v in vars_set if v}
+        for v in cleaned:
+            adj.setdefault(v, set()).update(cleaned - {v})
+
+    for law in task_inputs.get("conservation_laws") or []:
+        kind = str(law.get("kind") or "")
+        if kind == "expression_equality":
+            _link(extract_formula_symbols(str(law.get("lhs") or "")) | extract_formula_symbols(str(law.get("rhs") or "")))
+        elif kind == "static_equilibrium":
+            syms: set[str] = set()
+            for t in law.get("terms") or []:
+                syms |= extract_formula_symbols(str(t))
+            _link(syms)
+
+    for p in predicates:
+        if isinstance(p.target_value, str) and p.operator != "present":
+            _link({p.quantity} | extract_formula_symbols(p.target_value))
+
+    seeds: set[str] = set()
+    for f in findings_subset:
+        seeds.update(f.dependent_variables)
+
+    visited = set(seeds)
+    queue = list(seeds)
+    while queue:
+        cur = queue.pop()
+        for nxt in adj.get(cur, ()):
+            if nxt not in visited:
+                visited.add(nxt)
+                queue.append(nxt)
+    return visited
+
+
 def _check_claim_formula(
     claim: QuantityClaim,
+    draft: CandidateDraft,
     task_inputs: dict[str, Any],
+    givens: dict[str, tuple[float, str]],
     *,
     hard_when_discrepant: bool = True,
+    is_auxiliary: bool = False,
 ) -> VerificationFinding | None:
+    if any(op in claim.formula for op in (">=", "<=", "==", ">", "<")):
+        return None
+    if not claim.inputs_used and not draft.design_variables and not givens:
+        return None
+
     env: dict[str, float] = {}
-    for k, v in task_inputs.get("known_constants", {}).items():
-        if isinstance(v, (int, float)):
+    for c in draft.claims:
+        if c.value is not None and math.isfinite(c.value):
+            env[c.variable] = float(c.value)
+    for k, v in draft.design_variables.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
             env[str(k)] = float(v)
     for k, v in claim.inputs_used.items():
         key = str(k)
         env[key] = float(v)
         if "'" in key:
             env[key.replace("'", "_prime")] = float(v)
+    # Authoritative immutable givens win if exact key matches
+    for k, (gval, _) in givens.items():
+        env[k] = gval
+
     try:
         recomputed = safe_eval_formula(claim.formula, env)
     except ValueError as exc:
+        if not claim.inputs_used:
+            return None
         return VerificationFinding(
             predicate_id=f"FORMULA_{claim.step_id}_{claim.variable}",
             step_id=claim.step_id,
@@ -233,6 +619,8 @@ def _check_claim_formula(
             signed_margin=-0.1,
             normalized_residual=0.1,
             message=f"Step {claim.step_id} formula for {claim.variable} could not be parsed cleanly: {exc}",
+            is_auxiliary=is_auxiliary,
+            dependent_variables=[claim.variable],
         )
 
     assert claim.value is not None
@@ -256,6 +644,8 @@ def _check_claim_formula(
                 f"Step {claim.step_id} arithmetic/unit discrepancy for {claim.variable}: "
                 f"claimed {claim.value:.6g}, formula `{claim.formula}` gives {recomputed:.6g}{trap_msg}"
             ),
+            is_auxiliary=is_auxiliary,
+            dependent_variables=sorted({claim.variable} | extract_formula_symbols(claim.formula)),
         )
     return VerificationFinding(
         predicate_id=f"FORMULA_{claim.step_id}_{claim.variable}",
@@ -269,6 +659,8 @@ def _check_claim_formula(
         signed_margin=max(0.0, 0.015 - rel_err),
         normalized_residual=0.0,
         message=f"Step {claim.step_id} formula consistency verified for {claim.variable}.",
+        is_auxiliary=is_auxiliary,
+        dependent_variables=sorted({claim.variable} | extract_formula_symbols(claim.formula)),
     )
 
 
@@ -277,68 +669,50 @@ def _lookup_numeric(
     target_unit: str,
     draft: CandidateDraft,
     claim_by_var: dict[str, QuantityClaim],
-    task_inputs: dict[str, Any],
+    givens: dict[str, tuple[float, str]],
+    *,
+    require_explicit_unit: bool = False,
 ) -> tuple[float | None, str, str | None]:
-    """Looks up a variable from claims/design_variables/task_inputs and converts units."""
-    claim = claim_by_var.get(var_name)
-    raw_val: float | None = None
-    src_unit = ""
-    step_id = "DESIGN"
-    temp_mode = "unspecified"
-    press_mode = "unspecified"
+    """Looks up a variable via canonical `resolve_quantity_in_unit`."""
+    val, step_id, err, _ = resolve_quantity_in_unit(
+        var_name,
+        target_unit,
+        draft,
+        claim_by_var,
+        givens,
+        require_explicit_unit=require_explicit_unit,
+    )
+    return val, step_id, err
 
-    # Lookup prefers explicit design_variables when numeric (ensuring patch merges take effect),
-    # falling back to claim.value, final_answer, and task_inputs['given'].
-    if var_name in draft.design_variables:
-        v = draft.design_variables[var_name]
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
-            raw_val = float(v)
-            src_unit = str(
-                draft.design_variables.get(f"{var_name}_unit")
-                or (claim.unit if claim is not None else "")
-                or target_unit
-            )
-            if claim is not None:
-                step_id = claim.step_id
-                temp_mode = claim.temperature_mode
-                press_mode = claim.pressure_mode
-    elif claim is not None and claim.value is not None:
-        raw_val = claim.value
-        src_unit = claim.unit
-        step_id = claim.step_id
-        temp_mode = claim.temperature_mode
-        press_mode = claim.pressure_mode
-    elif var_name in draft.final_answer:
-        v = draft.final_answer[var_name]
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
-            raw_val = float(v)
-            src_unit = target_unit
-    elif var_name in (task_inputs.get("given") or {}):
-        g = task_inputs["given"][var_name]
-        if isinstance(g, dict):
-            raw_val = float(g["value"])
-            src_unit = str(g.get("unit") or target_unit)
-        elif isinstance(g, (int, float)):
-            raw_val = float(g)
-            src_unit = target_unit
 
-    if raw_val is None or not math.isfinite(raw_val):
-        return None, step_id, f"Missing or non-finite value for `{var_name}`"
+def _build_env(
+    draft: CandidateDraft,
+    task_inputs: dict[str, Any],
+    givens: dict[str, tuple[float, str]] | None = None,
+    pred_units: dict[str, str] | None = None,
+) -> dict[str, float]:
+    """Builds unit-normalized evaluation env via unified resolver with immutable task givens pinned."""
+    env: dict[str, float] = {}
+    p_units = pred_units or {}
+    gmap = givens if givens is not None else _given_numeric_map(task_inputs)
+    claim_by_var = {c.variable: c for c in draft.claims}
 
-    if target_unit and src_unit and src_unit != target_unit:
-        try:
-            converted = convert_value(
-                raw_val,
-                src_unit,
-                target_unit,
-                temperature_mode=temp_mode,
-                pressure_mode=press_mode,
-            )
-            return converted, step_id, None
-        except UnitConversionError as exc:
-            return None, step_id, str(exc)
-
-    return raw_val, step_id, None
+    candidate_keys: set[str] = (
+        set(claim_by_var.keys())
+        | {k for k, v in draft.design_variables.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+        | set(gmap.keys())
+        | set(draft.final_answer.keys())
+    )
+    for k in candidate_keys:
+        if k.endswith("_unit"):
+            continue
+        target_u = p_units.get(k, "")
+        val, _, err, _ = resolve_quantity_in_unit(
+            k, target_u, draft, claim_by_var, gmap, require_explicit_unit=False
+        )
+        if err is None and val is not None and math.isfinite(val):
+            env[k] = val
+    return env
 
 
 def _check_conservation_law(
@@ -347,34 +721,213 @@ def _check_conservation_law(
     draft: CandidateDraft,
     claim_by_var: dict[str, QuantityClaim],
     task_inputs: dict[str, Any],
+    givens: dict[str, tuple[float, str]],
+    pred_units: dict[str, str],
 ) -> VerificationFinding:
-    """Evaluates physical closure laws (heat balance, 3-phase power, statics, Darcy, mass)."""
+    """Evaluates physical closure laws with schema validation, unit normalization, and immutable givens."""
     law_id = str(law.get("id") or f"LAW_{idx + 1}")
     kind = str(law.get("kind") or "")
-    tol = float(law.get("rel_tol", 0.02))
-    unit = str(law.get("unit") or "")
-    step_id = str(law.get("step_id") or "CLOSURE")
+    try:
+        tol = float(law.get("rel_tol", 0.02))
+    except (TypeError, ValueError):
+        tol = float("nan")
+    if not math.isfinite(tol) or tol < 0.0:
+        return VerificationFinding(
+            predicate_id=law_id,
+            step_id=str(law.get("step_id") or "CLOSURE"),
+            law_category="conservation",
+            hard_or_soft="hard",
+            status=HardGateStatus.FAIL,
+            expected="finite non-negative rel_tol",
+            observed=repr(law.get("rel_tol")),
+            unit=str(law.get("unit") or ""),
+            signed_margin=-1.0,
+            normalized_residual=2.0,
+            message=f"Malformed conservation law `{law_id}`: non-finite or negative rel_tol.",
+        )
 
-    # Build canonical evaluation dict from design_variables + claims + task_inputs['given']
+    unit = str(law.get("unit") or "")
+    operand_units_raw = law.get("operand_units")
+    operand_units: dict[str, str] = (
+        {str(k): str(v) for k, v in operand_units_raw.items() if v}
+        if isinstance(operand_units_raw, dict)
+        else {}
+    )
+
+    lhs_expr = str(law.get("lhs") or "")
+    rhs_expr = str(law.get("rhs") or "")
+    lhs_var = lhs_expr.strip() if lhs_expr.strip().isidentifier() else ""
+
+    if kind == "expression_equality":
+        if not lhs_expr.strip() or not rhs_expr.strip():
+            return VerificationFinding(
+                predicate_id=law_id,
+                step_id=str(law.get("step_id") or "CLOSURE"),
+                law_category="conservation",
+                hard_or_soft="hard",
+                status=HardGateStatus.FAIL,
+                expected="non-empty lhs and rhs expressions",
+                observed=f"lhs={lhs_expr!r}, rhs={rhs_expr!r}",
+                unit=unit,
+                signed_margin=-1.0,
+                normalized_residual=2.0,
+                message=f"Malformed conservation law `{law_id}`: empty lhs or rhs.",
+            )
+        dep_syms = sorted(extract_formula_symbols(lhs_expr) | extract_formula_symbols(rhs_expr))
+    elif kind == "static_equilibrium":
+        raw_terms = law.get("terms")
+        if not isinstance(raw_terms, list) or len(raw_terms) == 0:
+            return VerificationFinding(
+                predicate_id=law_id,
+                step_id=str(law.get("step_id") or "CLOSURE"),
+                law_category="equilibrium",
+                hard_or_soft="hard",
+                status=HardGateStatus.FAIL,
+                expected="non-empty equilibrium terms list",
+                observed=repr(raw_terms),
+                unit=unit,
+                signed_margin=-1.0,
+                normalized_residual=2.0,
+                message=f"Malformed static_equilibrium law `{law_id}`: non-empty `terms` required (cannot pass vacuously).",
+            )
+        s: set[str] = set()
+        for t in raw_terms:
+            if not str(t).strip():
+                return VerificationFinding(
+                    predicate_id=law_id,
+                    step_id=str(law.get("step_id") or "CLOSURE"),
+                    law_category="equilibrium",
+                    hard_or_soft="hard",
+                    status=HardGateStatus.FAIL,
+                    expected="non-empty expression in every equilibrium term",
+                    observed=repr(raw_terms),
+                    unit=unit,
+                    signed_margin=-1.0,
+                    normalized_residual=2.0,
+                    message=f"Malformed static_equilibrium law `{law_id}`: empty term element.",
+                )
+            s |= extract_formula_symbols(str(t))
+        dep_syms = sorted(s)
+    else:
+        dep_syms = []
+
+    step_id = str(law.get("step_id") or "")
+    if not step_id:
+        if lhs_var and lhs_var in claim_by_var:
+            step_id = claim_by_var[lhs_var].step_id
+        else:
+            for sym in dep_syms:
+                if sym in claim_by_var:
+                    step_id = claim_by_var[sym].step_id
+                    break
+        if not step_id:
+            step_id = "CLOSURE"
+
     env: dict[str, float] = {}
-    for k, v in (task_inputs.get("given") or {}).items():
-        if isinstance(v, dict) and isinstance(v.get("value"), (int, float)):
-            env[k] = float(v["value"])
-        elif isinstance(v, (int, float)) and not isinstance(v, bool):
-            env[k] = float(v)
-    for c in draft.claims:
-        if c.value is not None and c.variable not in env:
-            env[c.variable] = c.value
-            if c.step_id and step_id == "CLOSURE":
-                step_id = c.step_id
-    for k, v in draft.design_variables.items():
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
-            env[k] = float(v)
+    eq_unit = unit
+    if kind == "static_equilibrium" and not eq_unit:
+        for sym in dep_syms:
+            _, su, _, _, _, _ = _resolve_raw_quantity(sym, draft, claim_by_var, givens)
+            if su:
+                eq_unit = su
+                break
+        if not eq_unit:
+            for sym in dep_syms:
+                if pred_units.get(sym):
+                    eq_unit = pred_units[sym]
+                    break
+
+    eq_dim_required = False
+    if kind == "static_equilibrium" and eq_unit:
+        try:
+            eq_dim_required = parse_unit(eq_unit).dim != (0, 0, 0, 0, 0)
+        except UnitConversionError as exc:
+            return VerificationFinding(
+                predicate_id=law_id,
+                step_id=step_id,
+                law_category="dimensional",
+                hard_or_soft="hard",
+                status=HardGateStatus.FAIL,
+                expected=f"valid equilibrium unit for {law_id}",
+                observed=f"{eq_unit!r} ({exc})",
+                unit=eq_unit,
+                signed_margin=-1.0,
+                normalized_residual=2.0,
+                message=f"Equilibrium `{law_id}` invalid target unit: {exc}",
+                dependent_variables=dep_syms,
+            )
+
+    law_dim_vec = None
+    law_mat_state = ""
+    if unit:
+        try:
+            law_u_def = parse_unit(unit)
+            law_dim_vec = law_u_def.dim
+            law_mat_state = law_u_def.material_state
+        except UnitConversionError:
+            law_dim_vec = None
+
+    any_eq_typed = False
+    if kind == "static_equilibrium":
+        any_eq_typed = bool(law.get("require_explicit_units")) or any(
+            bool(_resolve_raw_quantity(sym, draft, claim_by_var, givens)[1]) for sym in dep_syms
+        )
+
+    is_pure_additive_rhs = bool(
+        kind == "expression_equality"
+        and rhs_expr.strip()
+        and not any(ch in rhs_expr for ch in "*/^()0123456789")
+    )
+
+    for sym in dep_syms:
+        if kind == "static_equilibrium":
+            # Always convert EVERY equilibrium operand into the common balance unit eq_unit!
+            # operand_units (if declared) acts solely as fallback source unit, never overriding eq_unit.
+            expected_u = eq_unit or pred_units.get(sym, "")
+            req_explicit = bool(eq_dim_required and any_eq_typed)
+            fb_src_u = operand_units.get(sym, "")
+        else:
+            expected_u = operand_units.get(sym) or pred_units.get(sym) or (unit if sym == lhs_var else "")
+            if not expected_u and unit and is_pure_additive_rhs:
+                # For pure variable/additive expression equality (`F = X`, `z = a + b`), every term must
+                # be dimensionally convertible into the declared law unit `unit` (never comparing 1 kip == 1 ft!).
+                _, raw_u, _, _, _, _ = _resolve_raw_quantity(sym, draft, claim_by_var, givens)
+                if raw_u or (law_dim_vec and law_dim_vec != (0, 0, 0, 0, 0)):
+                    expected_u = unit
+            req_explicit = False
+            fb_src_u = operand_units.get(sym, "")
+
+        val, _, err, _ = resolve_quantity_in_unit(
+            sym,
+            expected_u,
+            draft,
+            claim_by_var,
+            givens,
+            require_explicit_unit=req_explicit,
+            fallback_src_unit=fb_src_u,
+        )
+        if err is not None or val is None:
+            is_missing = "Missing or non-finite value" in (err or "")
+            return VerificationFinding(
+                predicate_id=law_id,
+                step_id=step_id,
+                law_category="equilibrium" if (kind == "static_equilibrium" and is_missing) else ("dimensional" if not is_missing else "conservation"),
+                hard_or_soft="hard",
+                status=HardGateStatus.UNKNOWN if is_missing else HardGateStatus.FAIL,
+                expected=f"{sym} in {expected_u or 'valid units'}",
+                observed=err or "missing",
+                unit=unit or eq_unit,
+                signed_margin=-1.0,
+                normalized_residual=2.0,
+                message=f"Conservation law `{law_id}` cannot validate `{sym}`: {err}",
+                dependent_variables=dep_syms,
+            )
+        env[sym] = val
 
     try:
         if kind == "expression_equality":
-            lhs_val = safe_eval_formula(law["lhs"], env)
-            rhs_val = safe_eval_formula(law["rhs"], env)
+            lhs_val = safe_eval_formula(lhs_expr, env)
+            rhs_val = safe_eval_formula(rhs_expr, env)
             scale = max(abs(rhs_val), abs(lhs_val), float(law.get("min_scale", 1e-6)))
             rel_err = abs(lhs_val - rhs_val) / scale
             passed = rel_err <= tol
@@ -396,32 +949,35 @@ def _check_conservation_law(
                 expected=f"{rhs_val:.6g} {unit}".strip(),
                 observed=f"{lhs_val:.6g} {unit}".strip(),
                 unit=unit,
-                signed_margin=(tol - rel_err),
-                normalized_residual=0.0 if passed else min(rel_err / max(tol, 1e-6), 10.0),
+                signed_margin=round(tol - rel_err, 6),
+                normalized_residual=0.0 if passed else round(min(rel_err / max(tol, 1e-6), 10000.0), 6),
                 message=msg,
+                dependent_variables=dep_syms,
             )
         if kind == "static_equilibrium":
-            terms = [safe_eval_formula(t, env) for t in law.get("terms", [])]
+            terms = [safe_eval_formula(str(t), env) for t in law.get("terms", [])]
             net = sum(terms)
-            scale = max(sum(abs(t) for t in terms), 1.0)
+            scale = max(sum(abs(t) for t in terms), 1e-6)
             rel_err = abs(net) / scale
             passed = rel_err <= tol
+            out_unit = unit or eq_unit
             return VerificationFinding(
                 predicate_id=law_id,
                 step_id=step_id,
                 law_category="equilibrium",
                 hard_or_soft="hard",
                 status=HardGateStatus.PASS if passed else HardGateStatus.FAIL,
-                expected=f"0 ± {tol * scale:.4g} {unit}".strip(),
-                observed=f"{net:.4g} {unit}".strip(),
-                unit=unit,
-                signed_margin=(tol - rel_err),
-                normalized_residual=0.0 if passed else min(rel_err / max(tol, 1e-6), 10.0),
+                expected=f"0 ± {tol * scale:.4g} {out_unit}".strip(),
+                observed=f"{net:.4g} {out_unit}".strip(),
+                unit=out_unit,
+                signed_margin=round(tol - rel_err, 6),
+                normalized_residual=0.0 if passed else round(min(rel_err / max(tol, 1e-6), 10000.0), 6),
                 message=(
-                    f"Equilibrium `{law.get('label', law_id)}` closes (residual={net:.4g} {unit})."
+                    f"Equilibrium `{law.get('label', law_id)}` closes (residual={net:.4g} {out_unit})."
                     if passed
-                    else f"Equilibrium `{law.get('label', law_id)}` UNBALANCED: net={net:.4g} {unit}."
+                    else f"Equilibrium `{law.get('label', law_id)}` UNBALANCED: net={net:.4g} {out_unit}."
                 ),
+                dependent_variables=dep_syms,
             )
     except ValueError as exc:
         return VerificationFinding(
@@ -434,8 +990,9 @@ def _check_conservation_law(
             observed=str(exc),
             unit=unit,
             signed_margin=-1.0,
-            normalized_residual=1.0,
+            normalized_residual=2.0,
             message=f"Cannot evaluate conservation law `{law_id}`: {exc}",
+            dependent_variables=dep_syms,
         )
 
     return VerificationFinding(
@@ -448,8 +1005,9 @@ def _check_conservation_law(
         observed="unsupported",
         unit=unit,
         signed_margin=-1.0,
-        normalized_residual=1.0,
+        normalized_residual=2.0,
         message=f"Unsupported conservation law kind `{kind}`; marked UNKNOWN.",
+        dependent_variables=dep_syms,
     )
 
 
@@ -458,12 +1016,14 @@ def _evaluate_predicate(
     draft: CandidateDraft,
     claim_by_var: dict[str, QuantityClaim],
     task_inputs: dict[str, Any],
+    givens: dict[str, tuple[float, str]],
+    pred_units: dict[str, str],
 ) -> VerificationFinding:
     # 1. Deliverable presence check
     if pred.operator == "present":
         target_path = str(pred.target_value or pred.quantity)
         matched = any(
-            p == target_path or p.endswith("/" + target_path.lstrip("/")) or target_path in p
+            p == target_path or p.rstrip("/") == target_path.rstrip("/")
             for p in draft.deliverables_written
         )
         return VerificationFinding(
@@ -488,7 +1048,18 @@ def _evaluate_predicate(
         return _check_aabb_clashes(pred, draft, task_inputs)
 
     # 3. Numeric / dimensional / bound predicate
-    val, step_id, err = _lookup_numeric(pred.quantity, pred.unit, draft, claim_by_var, task_inputs)
+    val, step_id, err = _lookup_numeric(
+        pred.quantity,
+        pred.unit,
+        draft,
+        claim_by_var,
+        givens,
+        require_explicit_unit=(pred.law_category == "dimensional"),
+    )
+    dep_vars = [pred.quantity]
+    if isinstance(pred.target_value, str):
+        dep_vars = sorted({pred.quantity} | extract_formula_symbols(pred.target_value))
+
     if err is not None or val is None:
         return VerificationFinding(
             predicate_id=pred.id,
@@ -500,8 +1071,9 @@ def _evaluate_predicate(
             observed=err or "missing",
             unit=pred.unit,
             signed_margin=-1.0,
-            normalized_residual=1.0,
+            normalized_residual=2.0,
             message=f"Predicate {pred.id} ({pred.quantity}) failed check: {err}",
+            dependent_variables=dep_vars,
         )
 
     # Convention check: warn if temperature/pressure/geometry convention required
@@ -513,26 +1085,27 @@ def _evaluate_predicate(
         and claim.temperature_mode == "absolute"
     ):
         return VerificationFinding(
-                predicate_id=pred.id,
-                step_id=step_id,
-                law_category="convention",
-                hard_or_soft=pred.hard_or_soft,
-                status=HardGateStatus.FAIL,
-                expected=f"temperature difference ({pred.unit})",
-                observed="treated as absolute temperature",
-                unit=pred.unit,
-                signed_margin=-1.0,
-                normalized_residual=1.0,
-                message=f"Step {step_id} used absolute temperature mode where delta temperature `{pred.unit}` is required.",
+            predicate_id=pred.id,
+            step_id=step_id,
+            law_category="convention",
+            hard_or_soft=pred.hard_or_soft,
+            status=HardGateStatus.FAIL,
+            expected=f"temperature difference ({pred.unit})",
+            observed="treated as absolute temperature",
+            unit=pred.unit,
+            signed_margin=-1.0,
+            normalized_residual=2.0,
+            message=f"Step {step_id} used absolute temperature mode where delta temperature `{pred.unit}` is required.",
+            dependent_variables=dep_vars,
         )
 
     # Evaluate dynamic expression target if target_value is a string formula
     target_num: float
     if isinstance(pred.target_value, str):
-        env = _build_env(draft, task_inputs)
         try:
+            env = _build_env(draft, task_inputs, givens, pred_units)
             target_num = safe_eval_formula(pred.target_value, env)
-        except ValueError as exc:
+        except (ValueError, UnitConversionError) as exc:
             return VerificationFinding(
                 predicate_id=pred.id,
                 step_id=step_id,
@@ -543,8 +1116,9 @@ def _evaluate_predicate(
                 observed=f"formula err: {exc}",
                 unit=pred.unit,
                 signed_margin=-1.0,
-                normalized_residual=1.0,
+                normalized_residual=2.0,
                 message=f"Cannot evaluate target expression for {pred.id}: {exc}",
+                dependent_variables=dep_vars,
             )
     elif isinstance(pred.target_value, (int, float)):
         target_num = float(pred.target_value)
@@ -559,8 +1133,9 @@ def _evaluate_predicate(
             observed=str(val),
             unit=pred.unit,
             signed_margin=-1.0,
-            normalized_residual=1.0,
+            normalized_residual=2.0,
             message=f"Non-numeric target for {pred.id}; marked UNKNOWN.",
+            dependent_variables=dep_vars,
         )
 
     scale = max(abs(target_num), 1e-6)
@@ -583,8 +1158,12 @@ def _evaluate_predicate(
         signed_margin = (pred.tolerance - rel_err) * scale
         passed = rel_err <= pred.tolerance
 
-    residual = 0.0 if passed else min(abs(signed_margin) / scale, 10.0)
-    trap = detect_common_scale_error(val, target_num) if (not passed and pred.operator in ("==", "within_rel_tol")) else None
+    residual = 0.0 if passed else min(abs(signed_margin) / scale, 10000.0)
+    trap = (
+        detect_common_scale_error(val, target_num)
+        if (not passed and pred.operator in ("==", "within_rel_tol"))
+        else None
+    )
     clause_note = f" [{pred.code_clause}]" if pred.code_clause else ""
     trap_note = f" ({trap})" if trap else ""
     return VerificationFinding(
@@ -603,6 +1182,31 @@ def _evaluate_predicate(
             if passed
             else f"{pred.id}{clause_note}: `{pred.quantity}` = {val:.6g} {pred.unit} VIOLATES {pred.operator} {target_num:.6g} (margin {signed_margin:.4g}){trap_note}."
         ),
+        dependent_variables=dep_vars,
+    )
+
+
+def _validate_aabb_box(box: dict[str, Any], idx: int) -> tuple[bool, str]:
+    coords = ("x0", "y0", "z0", "x1", "y1", "z1")
+    for k in coords:
+        if k not in box:
+            return False, f"box[{idx}] missing coordinate `{k}`"
+        try:
+            v = float(box[k])
+        except (TypeError, ValueError):
+            return False, f"box[{idx}] non-numeric `{k}`"
+        if not math.isfinite(v):
+            return False, f"box[{idx}] non-finite `{k}`"
+    if float(box["x1"]) <= float(box["x0"]) or float(box["y1"]) <= float(box["y0"]) or float(box["z1"]) <= float(box["z0"]):
+        return False, f"box[{idx}] ({box.get('id', 'route')}) has non-positive extent (require x1>x0, y1>y0, z1>z0)"
+    return True, ""
+
+
+def _aabb_box_summary(b: dict[str, Any]) -> str:
+    return (
+        f"[x={float(b['x0']):.2f}..{float(b['x1']):.2f}, "
+        f"y={float(b['y0']):.2f}..{float(b['y1']):.2f}, "
+        f"z={float(b['z0']):.2f}..{float(b['z1']):.2f}]"
     )
 
 
@@ -611,13 +1215,30 @@ def _check_aabb_clashes(
     draft: CandidateDraft,
     task_inputs: dict[str, Any],
 ) -> VerificationFinding:
-    """Checks 3D axis-aligned bounding boxes (routing_boxes + fixed obstacles) for collisions."""
-    clearance = float(
-        pred.target_value.get("clearance_m", 0.0)
-        if isinstance(pred.target_value, dict)
-        else 0.0
-    )
+    """Checks 3D axis-aligned bounding boxes (routing_boxes + fixed obstacles) with continuous residuals."""
+    target_cfg = pred.target_value if isinstance(pred.target_value, dict) else {}
+    clearance = float(target_cfg.get("clearance_m", 0.0))
+    required_systems = [str(s) for s in (target_cfg.get("required_systems") or [])]
+    min_boxes = int(target_cfg.get("min_boxes", 1))
+
     obstacles = list(task_inputs.get("obstacles") or [])
+    for idx, obs in enumerate(obstacles):
+        ok_obs, err_obs = _validate_aabb_box(obs, idx)
+        if not ok_obs:
+            return VerificationFinding(
+                predicate_id=pred.id,
+                step_id="ROUTING",
+                law_category="clash",
+                hard_or_soft=pred.hard_or_soft,
+                status=HardGateStatus.UNKNOWN,
+                expected="valid obstacle 3D AABB coordinates",
+                observed=err_obs,
+                unit="m",
+                signed_margin=-1.0,
+                normalized_residual=5.0,
+                message=f"Malformed obstacle AABB specification: {err_obs}.",
+                dependent_variables=["routing_boxes"],
+            )
     boxes = list(draft.routing_boxes)
     if not boxes:
         return VerificationFinding(
@@ -630,33 +1251,122 @@ def _check_aabb_clashes(
             observed="0 routing boxes",
             unit="m",
             signed_margin=-1.0,
-            normalized_residual=1.0,
+            normalized_residual=5.0,
             message="No routing bounding boxes found to verify clash-free clearance.",
+            dependent_variables=["routing_boxes"],
         )
 
+    malformed: list[str] = []
+    for idx, b in enumerate(boxes):
+        ok, err_msg = _validate_aabb_box(b, idx)
+        if not ok:
+            malformed.append(err_msg)
+    if malformed:
+        return VerificationFinding(
+            predicate_id=pred.id,
+            step_id="ROUTING",
+            law_category="clash",
+            hard_or_soft=pred.hard_or_soft,
+            status=HardGateStatus.FAIL,
+            expected="valid finite 3D AABB routing boxes (x1>x0, y1>y0, z1>z0)",
+            observed="; ".join(malformed[:3]),
+            unit="m",
+            signed_margin=-1.0,
+            normalized_residual=5.0 + float(len(malformed)),
+            message=f"Malformed routing AABB geometry: {'; '.join(malformed[:4])}.",
+            dependent_variables=["routing_boxes"],
+        )
+
+    if len(boxes) < min_boxes:
+        return VerificationFinding(
+            predicate_id=pred.id,
+            step_id="ROUTING",
+            law_category="clash",
+            hard_or_soft=pred.hard_or_soft,
+            status=HardGateStatus.FAIL,
+            expected=f">= {min_boxes} routing boxes",
+            observed=f"{len(boxes)} routing box(es)",
+            unit="m",
+            signed_margin=-float(min_boxes - len(boxes)),
+            normalized_residual=4.0 + float(min_boxes - len(boxes)),
+            message=f"Incomplete routing_boxes: expected >= {min_boxes} boxes, got {len(boxes)}.",
+            dependent_variables=["routing_boxes"],
+        )
+
+    if required_systems:
+        present_sys = {str(b.get("system") or b.get("id") or "") for b in boxes}
+        missing_sys = [s for s in required_systems if s not in present_sys]
+        if missing_sys:
+            return VerificationFinding(
+                predicate_id=pred.id,
+                step_id="ROUTING",
+                law_category="clash",
+                hard_or_soft=pred.hard_or_soft,
+                status=HardGateStatus.FAIL,
+                expected=f"routing systems {required_systems}",
+                observed=f"missing {', '.join(missing_sys)}",
+                unit="m",
+                signed_margin=-float(len(missing_sys)),
+                normalized_residual=4.0 + float(len(missing_sys)),
+                message=f"Routing missing required system(s): {', '.join(missing_sys)}.",
+                dependent_variables=["routing_boxes"],
+            )
+
     clashes: list[str] = []
+    penetrations: list[float] = []
     min_gap = float("inf")
-    all_fixed = obstacles
     for b in boxes:
         bid = str(b.get("id") or b.get("system") or "route")
-        for obs in all_fixed:
+        for obs in obstacles:
             oid = str(obs.get("id") or "obstacle")
             gap = _aabb_signed_gap(b, obs, clearance)
             min_gap = min(min_gap, gap)
             if gap < 0:
-                clashes.append(f"{bid} vs {oid} (penetration={-gap:.3f}m)")
+                pen = -gap
+                penetrations.append(pen)
+                clashes.append(
+                    f"{bid} {_aabb_box_summary(b)} vs {oid} {_aabb_box_summary(obs)} "
+                    f"(deficit={pen:.3f}m, need >= {clearance:.2f}m clearance)"
+                )
+
     for i in range(len(boxes)):
         for j in range(i + 1, len(boxes)):
             b1, b2 = boxes[i], boxes[j]
             if b1.get("system") and b1.get("system") == b2.get("system"):
-                continue  # Connected segments of the same run may touch
+                # Same-system segments may connect end-to-end, but strict volumetric overlap is a self-clash
+                ox = min(float(b1["x1"]), float(b2["x1"])) - max(float(b1["x0"]), float(b2["x0"]))
+                oy = min(float(b1["y1"]), float(b2["y1"])) - max(float(b1["y0"]), float(b2["y0"]))
+                oz = min(float(b1["z1"]), float(b2["z1"])) - max(float(b1["z0"]), float(b2["z0"]))
+                if ox > 1e-6 and oy > 1e-6 and oz > 1e-6:
+                    pen = min(ox, oy, oz)
+                    penetrations.append(pen)
+                    clashes.append(
+                        f"{b1.get('id', i)} self-overlap {b2.get('id', j)} (overlap={pen:.3f}m)"
+                    )
+                continue
             gap = _aabb_signed_gap(b1, b2, clearance)
             min_gap = min(min_gap, gap)
             if gap < 0:
-                clashes.append(f"{b1.get('id', i)} vs {b2.get('id', j)} (penetration={-gap:.3f}m)")
+                pen = -gap
+                penetrations.append(pen)
+                clashes.append(
+                    f"{b1.get('id', i)} {_aabb_box_summary(b1)} vs {b2.get('id', j)} {_aabb_box_summary(b2)} "
+                    f"(deficit={pen:.3f}m, need >= {clearance:.2f}m)"
+                )
 
     passed = len(clashes) == 0
     margin = min_gap if math.isfinite(min_gap) else 0.0
+    total_pen = sum(penetrations)
+    # Mathematically continuous residual across both clash counts and clearance deficits:
+    # vanishes strictly at zero violations and never jumps discontinuously as a pair clears.
+    cont_residual = (
+        0.0
+        if passed
+        else round(
+            total_pen / max(clearance, 0.1) if total_pen > 0 else 1e-4 * float(len(clashes)),
+            6,
+        )
+    )
     return VerificationFinding(
         predicate_id=pred.id,
         step_id="ROUTING",
@@ -664,15 +1374,16 @@ def _check_aabb_clashes(
         hard_or_soft=pred.hard_or_soft,
         status=HardGateStatus.PASS if passed else HardGateStatus.FAIL,
         expected=f"0 clashes (clearance >= {clearance:.3f} m)",
-        observed=f"{len(clashes)} clash(es): {'; '.join(clashes[:4])}" if clashes else f"0 clashes (min gap {margin:.3f} m)",
+        observed=f"{len(clashes)} clash(es), sum_deficit={total_pen:.3f}m" if clashes else f"0 clashes (min gap {margin:.3f} m)",
         unit="m",
         signed_margin=round(margin, 4),
-        normalized_residual=0.0 if passed else float(len(clashes)),
+        normalized_residual=cont_residual,
         message=(
-            f"All {len(boxes)} routed volumes are clash-free against {len(all_fixed)} obstacles (min gap {margin:.3f} m)."
+            f"All {len(boxes)} routed volumes are clash-free against {len(obstacles)} obstacles (min gap {margin:.3f} m)."
             if passed
             else f"Detected {len(clashes)} geometric clash(es): {'; '.join(clashes[:4])}."
         ),
+        dependent_variables=["routing_boxes"],
     )
 
 
@@ -687,28 +1398,11 @@ def _aabb_signed_gap(a: dict[str, Any], b: dict[str, Any], clearance: float) -> 
     dz = max(az0 - bz1, bz0 - az1, 0.0)
     sep = math.sqrt(dx * dx + dy * dy + dz * dz)
     if dx == 0.0 and dy == 0.0 and dz == 0.0:
-        # Compute penetration depth as negative overlap
         ox = min(ax1, bx1) - max(ax0, bx0)
         oy = min(ay1, by1) - max(ay0, by0)
         oz = min(az1, bz1) - max(az0, bz0)
         return -min(ox, oy, oz) - clearance
     return sep - clearance
-
-
-def _build_env(draft: CandidateDraft, task_inputs: dict[str, Any]) -> dict[str, float]:
-    env: dict[str, float] = {}
-    for k, v in (task_inputs.get("given") or {}).items():
-        if isinstance(v, dict) and isinstance(v.get("value"), (int, float)):
-            env[k] = float(v["value"])
-        elif isinstance(v, (int, float)) and not isinstance(v, bool):
-            env[k] = float(v)
-    for c in draft.claims:
-        if c.value is not None and c.variable not in env:
-            env[c.variable] = c.value
-    for k, v in draft.design_variables.items():
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
-            env[k] = float(v)
-    return env
 
 
 def build_conflict_certificate(
@@ -717,19 +1411,36 @@ def build_conflict_certificate(
     *,
     required_variables: list[str] | None = None,
     present_variables: set[str] | None = None,
+    task_inputs: dict[str, Any] | None = None,
 ) -> ConflictCertificate:
-    """Builds a minimal, targeted `ConflictCertificate` naming exact broken steps & variables."""
+    """Builds a minimal, dependency-aware `ConflictCertificate` naming exact broken steps & coupled equations."""
     failed_predicates = [f.predicate_id for f in report.conflicts]
     violated_steps = report.violated_steps or ["GENERAL"]
-    dep_vars = sorted({
-        f.predicate_id.split("_")[-1] if f.predicate_id.startswith("FORMULA_") else f.message.split("`")[1]
-        for f in report.conflicts
-        if "`" in f.message or f.predicate_id.startswith("FORMULA_")
-    })
+    dep_set: set[str] = set()
+    for f in report.conflicts:
+        dep_set.update(f.dependent_variables)
+    dep_vars = sorted(dep_set)
+
     bullet_lines = [
         f"- [{f.predicate_id} | Step {f.step_id} | {f.law_category}] Expected `{f.expected}`, observed `{f.observed}`: {f.message}"
         for f in report.conflicts[:8]
     ]
+
+    # Surface coupled conservation laws touching any failing variable so multi-variable adjustments
+    # (e.g. changing I_x AND recomputing delta_in simultaneously) happen in one atomic patch.
+    coupled_law_notes: list[str] = []
+    for law in (task_inputs or {}).get("conservation_laws") or []:
+        if law.get("kind") == "expression_equality":
+            syms = extract_formula_symbols(str(law.get("lhs") or "")) | extract_formula_symbols(str(law.get("rhs") or ""))
+            if syms & dep_set:
+                coupled_law_notes.append(f"  * {law.get('id', 'LAW')}: {law.get('lhs')} == {law.get('rhs')}")
+    law_note = (
+        "\nCoupled conservation equations involving failing variables (recompute ALL coupled variables consistently whenever any design variable changes):\n"
+        + "\n".join(coupled_law_notes[:6])
+        if coupled_law_notes
+        else ""
+    )
+
     missing_req = [
         v for v in (required_variables or []) if present_variables is None or v not in present_variables
     ]
@@ -746,6 +1457,7 @@ def build_conflict_certificate(
     instruction = (
         f"Targeted Repair Round {round_index}: Fix ONLY the failing constraints below.\n"
         + "\n".join(bullet_lines)
+        + law_note
         + missing_note
         + f"\n{preserved_note}\nReturn updated JSON with patched `claims`, `design_variables`, `routing_boxes`, and `final_answer`."
     )

@@ -104,11 +104,21 @@ export const TrajectoryReplay: React.FC<Props> = ({ report, selectedTask, onSele
             const passed = ver?.all_hard_passed ?? false;
             const compactMode =
               predicateScope === "compact" && attempts.length > 1 && (ver?.conflicts.length ?? 0) > 0;
-            const visibleFindings = ver
+            const rawFindings = ver
               ? compactMode
                 ? ver.findings.filter((f) => f.status !== "pass")
                 : ver.findings
               : [];
+            const visibleFindings = rawFindings.slice().sort((a, b) => {
+              const auxA = a.is_auxiliary || a.predicate_id.startsWith("FORMULA_") ? 1 : 0;
+              const auxB = b.is_auxiliary || b.predicate_id.startsWith("FORMULA_") ? 1 : 0;
+              if (auxA !== auxB) return auxA - auxB;
+              const hardA = a.hard_or_soft === "hard" ? 0 : 1;
+              const hardB = b.hard_or_soft === "hard" ? 0 : 1;
+              if (hardA !== hardB) return hardA - hardB;
+              const statRank = (s: string) => (s === "fail" ? 0 : s === "unknown" ? 1 : 2);
+              return statRank(a.status) - statRank(b.status);
+            });
             return (
               <div
                 key={att.attempt_index}
@@ -142,19 +152,34 @@ export const TrajectoryReplay: React.FC<Props> = ({ report, selectedTask, onSele
                 </div>
 
                 {att.rollback_reason && (
-                  <div
-                    style={{
-                      background: "#fef7e0",
-                      border: "1px solid #f5d67b",
-                      borderRadius: 6,
-                      padding: "7px 10px",
-                      fontSize: 12,
-                      color: "#7c4700",
-                      marginBottom: 8,
-                    }}
-                  >
-                    {att.rollback_reason}
-                  </div>
+                  <>
+                    <div
+                      style={{
+                        background: "#fef7e0",
+                        border: "1px solid #f5d67b",
+                        borderRadius: 6,
+                        padding: "7px 10px",
+                        fontSize: 12,
+                        color: "#7c4700",
+                        marginBottom: 8,
+                      }}
+                    >
+                      {att.rollback_reason}
+                    </div>
+                    {(att.parent_residual != null || att.parent_worst_margin != null) && (
+                      <div className="rollback-diff-bar tabular">
+                        <span>
+                          <strong>Rejected Proposal</strong> ({att.candidate_hash}): residual={att.candidate_residual?.toFixed(3) ?? "—"}
+                          {att.candidate_worst_margin != null ? `, worst margin ${att.candidate_worst_margin.toFixed(3)}` : ""}
+                        </span>
+                        <span>vs</span>
+                        <span>
+                          <strong>Retained Parent</strong> ({att.parent_hash}): residual={att.parent_residual?.toFixed(3) ?? "—"}
+                          {att.parent_worst_margin != null ? `, worst margin ${att.parent_worst_margin.toFixed(3)}` : ""}
+                        </span>
+                      </div>
+                    )}
+                  </>
                 )}
 
                 {att.certificate && (
@@ -207,8 +232,8 @@ export const TrajectoryReplay: React.FC<Props> = ({ report, selectedTask, onSele
                                   {f.hard_or_soft === "soft" && f.status !== "pass" ? "soft warn" : f.status}
                                 </span>
                               </td>
-                              <td className="mono">{f.expected}</td>
-                              <td className="mono">{f.observed}</td>
+                              <td className="mono">{f.expected.replace(/`/g, "")}</td>
+                              <td className="mono">{f.observed.replace(/`/g, "")}</td>
                               <td className="mono">
                                 {f.signed_margin !== null
                                   ? Math.abs(f.signed_margin) >= 100

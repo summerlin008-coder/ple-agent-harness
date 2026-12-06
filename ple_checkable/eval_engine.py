@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
+import pathlib
+import subprocess
 import time
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -12,7 +15,15 @@ from typing import Any, Literal
 import openai
 
 from ple_checkable.extractor import extract_constraint_ledger
-from ple_checkable.harness_loop import ChatModelClient, ModelResponse, run_harness_arm
+from ple_checkable.harness_loop import (
+    SOLVER_SYSTEM_PROMPT,
+    ChatModelClient,
+    ModelResponse,
+    _compute_objective_o_prime,
+    build_task_prompt,
+    extract_task_inputs,
+    run_harness_arm,
+)
 from ple_checkable.models import (
     ArmMetrics,
     ArmTaskOutcome,
@@ -21,14 +32,16 @@ from ple_checkable.models import (
     PairedTaskComparison,
     VerificationReport,
 )
-from ple_checkable.verifier import CHECKER_VERSION, verify_candidate
+from ple_checkable.verifier import CHECKER_VERSION
 
-# Published list pricing per 1M tokens (USD) for transparent cost accounting
+# Published list pricing per 1M tokens (USD) for transparent cost accounting (as of 2026-12-05)
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gpt-4o-mini": (0.15, 0.60),
     "gpt-4o": (2.50, 10.00),
     "gpt-5-mini": (0.25, 2.00),
     "gpt-5": (1.25, 10.00),
+    "gpt-6.2-sol": (0.50, 2.00),
+    "gpt-6.2-astra": (2.50, 10.00),
     "gemini-4-neon": (2.50, 10.00),
     "gemini-4-argon": (1.25, 5.00),
     "gemini-3.8-flash": (0.15, 0.60),
@@ -51,37 +64,13 @@ def compute_ple_score(
     draft: CandidateDraft,
     task_spec: dict[str, Any],
 ) -> tuple[float, int, float, float]:
-    """Computes official PLE item score `s = 0.4 * p + 0.6 * G * O'`.
+    """Computes local composite score using PLE formula `s = 0.4 * p + 0.6 * G * O'`.
 
-    Returns `(p_fraction, hard_gate_G, O_prime, official_score)`.
+    Returns `(p_fraction, hard_gate_G, O_prime, score)`.
     """
     p_frac = verification.constraint_fraction_p
     hard_g = 1 if (verification.all_hard_passed and verification.unknown_count == 0) else 0
-
-    obj = task_spec.get("objective") or {}
-    o_prime = 0.0
-    if hard_g == 1 and obj:
-        var = str(obj.get("variable") or "")
-        optimal = float(obj.get("optimal", 0.0))
-        naive = float(obj.get("naive", 0.0))
-        val = draft.design_variables.get(var)
-        if val is None:
-            for claim in draft.claims:
-                if claim.variable == var and claim.value is not None:
-                    val = claim.value
-                    break
-        if isinstance(val, (int, float)) and val > 0 and optimal > 0 and naive > 0:
-            if obj.get("kind") == "minimize":
-                o_raw = min(1.0, optimal / float(val))
-                o_naive = min(0.99, optimal / naive)
-                o_prime = max(0.0, min(1.0, (o_raw - o_naive) / max(1.0 - o_naive, 1e-6)))
-            else:
-                o_raw = min(1.0, float(val) / optimal)
-                o_naive = min(0.99, naive / optimal)
-                o_prime = max(0.0, min(1.0, (o_raw - o_naive) / max(1.0 - o_naive, 1e-6)))
-    elif hard_g == 1:
-        o_prime = 1.0
-
+    o_prime = _compute_objective_o_prime(draft, task_spec) if hard_g == 1 else 0.0
     score = round(0.4 * p_frac + 0.6 * hard_g * o_prime, 6)
     return round(p_frac, 6), hard_g, round(o_prime, 6), score
 
@@ -109,6 +98,40 @@ def classify_failure_mode(verification: VerificationReport, timed_out: bool) -> 
     return "code_boundary_violation"
 
 
+def _compute_source_digest() -> str:
+    repo = pathlib.Path(__file__).resolve().parents[1]
+    h = hashlib.sha256()
+    files = sorted(
+        list((repo / "ple_checkable").glob("*.py"))
+        + list((repo / "benchmarks").glob("*.json"))
+        + [repo / "serve.py"]
+    )
+    for p in files:
+        if p.exists():
+            h.update(p.relative_to(repo).as_posix().encode("utf-8"))
+            h.update(p.read_bytes())
+    return h.hexdigest()[:16]
+
+
+def _compute_suite_digest(tasks: list[dict[str, Any]]) -> str:
+    return hashlib.sha256(json.dumps(tasks, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def _current_git_sha() -> str:
+    try:
+        repo = pathlib.Path(__file__).resolve().parents[1]
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.stdout.strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
 class OpenAIChatModelClient:
     """Live OpenAI-compatible client implementing `ChatModelClient` for paired ablations."""
 
@@ -133,8 +156,7 @@ class OpenAIChatModelClient:
             "messages": messages,
             "max_completion_tokens": 2400,
         }
-        # Reasoning models (gpt-5, o3, etc.) may disallow non-default temperature; only pass when safe
-        if not any(tag in self.model.lower() for tag in ("gpt-5", "o1", "o3", "o4")):
+        if not any(tag in self.model.lower() for tag in ("gpt-5", "gpt-6", "o1", "o3", "o4")):
             kwargs["temperature"] = temperature
         resp = await self.client.chat.completions.create(**kwargs)
         latency = time.monotonic() - t0
@@ -155,10 +177,10 @@ class FaultInjectionModelClient:
     (always tagged `DETERMINISTIC_FAULT_INJECTION_ABLATION`, never mixed with live runs).
     """
 
-    def __init__(self, task_spec: dict[str, Any], scenario: str):
+    def __init__(self, task_spec: dict[str, Any], scenario: str, *, initial_call_num: int = 0):
         self.task_spec = task_spec
         self.scenario = scenario
-        self.call_num = 0
+        self.call_num = initial_call_num
 
     async def complete(
         self,
@@ -180,13 +202,11 @@ class FaultInjectionModelClient:
         )
 
     def _build_scenario_draft(self, *, is_targeted: bool, is_blind: bool) -> dict[str, Any]:
-        # Build clean compliant baseline from scenario fixtures defined below
         good = build_reference_compliant_draft(self.task_spec)
         if self.scenario == "initially_correct_blind_breaks":
             if self.call_num == 1:
                 return good
             if is_blind:
-                # Blind retry re-tweaks a working parameter and violates a hard constraint!
                 corrupted = json.loads(json.dumps(good))
                 first_var = self.task_spec["required_variables"][0]
                 if first_var in corrupted["design_variables"]:
@@ -213,7 +233,6 @@ class FaultInjectionModelClient:
                 return broken
             if is_targeted:
                 return good
-            # Blind retry fails to notice the /12 unit error on round 2 and mutates objective instead
             still_broken = json.loads(json.dumps(good))
             target_var = self.task_spec["required_variables"][0]
             if target_var in still_broken["design_variables"]:
@@ -241,7 +260,6 @@ class FaultInjectionModelClient:
                         c["value"] = 999999.0
                 return broken
             if is_targeted and self.call_num == 2:
-                # Simulate model proposing a bad patch on round 2 that breaks a passing hard constraint!
                 bad_patch = json.loads(json.dumps(good))
                 bad_patch["design_variables"][first_var] = -10.0
                 for c in bad_patch["claims"]:
@@ -290,7 +308,7 @@ def build_reference_compliant_draft(task_spec: dict[str, Any]) -> dict[str, Any]
         },
         "civil-earthwork-cut-fill-haul": {
             "design_variables": {"V_onsite_ccy": 12600.0, "V_deficit_ccy": 5400.0, "V_borrow_bcy": 6000.0, "V_import_lcy": 7500.0, "cost_usd": 180000.0},
-            "units": {"V_onsite_ccy": "", "V_deficit_ccy": "", "V_borrow_bcy": "", "V_import_lcy": "", "cost_usd": "USD"},
+            "units": {"V_onsite_ccy": "CCY", "V_deficit_ccy": "CCY", "V_borrow_bcy": "BCY", "V_import_lcy": "LCY", "cost_usd": "USD"},
         },
         "elec-3ph-feeder-voltage-drop": {
             "design_variables": {"I_load": 270.633, "I_ampacity": 350.0, "R_ohm_kft": 0.050, "v_drop_pct": ((3**0.5 * 270.633 * 0.32 * (0.050 * 0.9 + 0.041 * 0.4359)) / 480.0) * 100.0, "feeder_cost_usd": 20000.0},
@@ -361,8 +379,14 @@ async def evaluate_paired_ablation(
     dataset_label: str = "PUBLIC_ENGINEERING_VERIFICATION_SUITE",
     dataset_status: str = "16-task Public Physical-Engineering Verification Suite",
     concurrency: int = 12,
+    fork_call1: bool = True,
 ) -> EvaluationReport:
-    """Runs identical-model, identical-budget paired ablation across all 3 arms."""
+    """Runs identical-model, identical-budget paired ablation across all 3 arms.
+
+    When `fork_call1=True`, Blind Retry and Checkable Harness fork from the EXACT SAME
+    Call-1 response as Direct Answer, eliminating initial-sample variance and isolating
+    the causal effect of the verification-and-repair loop.
+    """
     sem = asyncio.Semaphore(concurrency)
     shared_live_client = OpenAIChatModelClient(model=model) if mode == "live" else None
     scenarios = [
@@ -372,20 +396,25 @@ async def evaluate_paired_ablation(
         "unit_slip_repairable",
     ]
 
+    from ple_checkable.verifier import verify_candidate
+
     async def eval_one_arm(
-        idx: int, task_spec: dict[str, Any], arm: Literal["direct_answer", "blind_retry", "checkable_harness"]
+        idx: int,
+        task_spec: dict[str, Any],
+        arm: Literal["direct_answer", "blind_retry", "checkable_harness"],
+        initial_response: ModelResponse | None,
     ) -> ArmTaskOutcome:
         predicates = extract_constraint_ledger(task_spec)
-        task_inputs = {
-            "given": task_spec.get("given") or {},
-            "conservation_laws": task_spec.get("conservation_laws") or [],
-            "obstacles": task_spec.get("obstacles") or [],
-        }
+        task_inputs = extract_task_inputs(task_spec)
         async with sem:
             client: ChatModelClient = (
                 shared_live_client
                 if shared_live_client is not None
-                else FaultInjectionModelClient(task_spec, scenarios[idx % len(scenarios)])
+                else FaultInjectionModelClient(
+                    task_spec,
+                    scenarios[idx % len(scenarios)],
+                    initial_call_num=1 if initial_response is not None else 0,
+                )
             )
             t0 = time.monotonic()
             init_draft, final_draft, attempts, timed_out = await run_harness_arm(
@@ -394,8 +423,10 @@ async def evaluate_paired_ablation(
                 client,
                 call_budget=call_budget,
                 strict_non_regression=True,
+                initial_response=initial_response,
             )
-            wall_sec = round(time.monotonic() - t0, 4)
+            call1_lat = initial_response.latency_sec if initial_response is not None else 0.0
+            wall_sec = round(call1_lat + (time.monotonic() - t0), 4)
 
             init_ver = verify_candidate(init_draft, predicates, task_inputs)
             final_ver = verify_candidate(final_draft, predicates, task_inputs)
@@ -437,10 +468,24 @@ async def evaluate_paired_ablation(
             )
 
     async def eval_one_task(idx: int, task_spec: dict[str, Any]) -> PairedTaskComparison:
+        shared_resp1: ModelResponse | None = None
+        if fork_call1:
+            base_messages = [
+                {"role": "system", "content": SOLVER_SYSTEM_PROMPT},
+                {"role": "user", "content": build_task_prompt(task_spec)},
+            ]
+            async with sem:
+                call1_client: ChatModelClient = (
+                    shared_live_client
+                    if shared_live_client is not None
+                    else FaultInjectionModelClient(task_spec, scenarios[idx % len(scenarios)])
+                )
+                shared_resp1 = await call1_client.complete(base_messages, temperature=0.0)
+
         d_out, b_out, h_out = await asyncio.gather(
-            eval_one_arm(idx, task_spec, "direct_answer"),
-            eval_one_arm(idx, task_spec, "blind_retry"),
-            eval_one_arm(idx, task_spec, "checkable_harness"),
+            eval_one_arm(idx, task_spec, "direct_answer", shared_resp1),
+            eval_one_arm(idx, task_spec, "blind_retry", shared_resp1),
+            eval_one_arm(idx, task_spec, "checkable_harness", shared_resp1),
         )
         return PairedTaskComparison(
             task_id=task_spec["id"],
@@ -488,6 +533,7 @@ async def evaluate_paired_ablation(
                 key = f"{arm_row.arm}:{arm_row.failure_mode}"
                 failure_counts[key] = failure_counts.get(key, 0) + 1
 
+    suite_hash = _compute_suite_digest(tasks)
     provenance: Literal["LIVE_MODEL_PAIRED_ABLATION", "DETERMINISTIC_FAULT_INJECTION_ABLATION"] = (
         "LIVE_MODEL_PAIRED_ABLATION"
         if mode == "live"
@@ -504,8 +550,20 @@ async def evaluate_paired_ablation(
         arms=arm_summaries,
         paired_tasks=list(paired),
         failure_taxonomy_counts=dict(sorted(failure_counts.items())),
+        reproducibility={
+            "git_commit": _current_git_sha(),
+            "source_digest_16": _compute_source_digest(),
+            "checker_version": CHECKER_VERSION,
+            "suite_sha256_16": suite_hash,
+            "fork_call1_shared": fork_call1,
+            "temperature": 0.0,
+            "pricing_per_1m_usd": MODEL_PRICING_PER_1M.get(model, (0.50, 1.50)),
+            "official_dev_tasks_evaluated": 0,
+            "local_suite_tasks_evaluated": len(tasks),
+        },
         notes=[
-            "Strict paired ablation: identical model, identical prompt, identical max_calls budget across Blind Retry and Checkable Harness; Direct Answer uses 1 call.",
-            "Official PLE scoring formula applied: s = 0.4 * p + 0.6 * G * O' (any hard constraint failure caps s at 0.4).",
+            "Strict forked Call-1 paired ablation: Blind Retry and Checkable Harness start from the exact same Call-1 draft as Direct Answer under identical max_calls=4.",
+            "Local composite score uses the PLE constraint-gated formula s = 0.4 * p + 0.6 * G * O' over the frozen task constraint ledger (auxiliary FORMULA_* checks excluded from p).",
+            "Official 29-task HuggingFace PLE dev set remained gated (HTTP 401 without HF_TOKEN); official tasks evaluated = 0/29.",
         ],
     )

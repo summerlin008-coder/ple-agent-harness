@@ -12,7 +12,7 @@ from ple_checkable.models import CandidateDraft, ConstraintPredicate, QuantityCl
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 _ARITH_VALUE_RE = re.compile(
-    r'(:\s*)([-+]?\d+(?:\.\d+)?(?:\s*[*/+-]\s*[-+]?\d+(?:\.\d+)?)+)(\s*[,}\]])'
+    r'(:\s*)([()0-9.+\-*/\s]+?)(\s*[,}\]])'
 )
 _TRAILING_COMMA_RE = re.compile(r",(\s*[}\]])")
 
@@ -39,17 +39,43 @@ def _safe_const_eval(expr: str) -> float | None:
         return None
 
 
+def _quote_unquoted_expr_values(raw: str) -> str:
+    """Quotes unquoted symbolic value expressions (e.g. `\"x\": 0.55 * \"B_ft\"`) so json.loads succeeds."""
+    pattern = re.compile(
+        r'((?:^|[{,\n]\s*)"[^"\n]+"\s*:)\s*(?![{\["\s]|(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(?:,|}|\]))([^\n{}\[\]]+?)(\s*(?:,|}|\]))'
+    )
+
+    def _quote(m: re.Match[str]) -> str:
+        val_txt = m.group(2).strip()
+        num = _safe_const_eval(val_txt)
+        if num is not None:
+            return f"{m.group(1)} {num:.8g}{m.group(3)}"
+        return f"{m.group(1)} {json.dumps(val_txt)}{m.group(3)}"
+
+    return pattern.sub(_quote, raw)
+
+
 def _sanitize_json_like(raw: str) -> str:
-    """Repairs common LLM JSON slips: inline arithmetic expressions and trailing commas."""
+    """Repairs common LLM JSON slips: inline arithmetic expressions, symbolic unquoted exprs, and trailing commas."""
     def _repl(m: re.Match[str]) -> str:
-        val = _safe_const_eval(m.group(2))
+        expr = m.group(2).strip()
+        if not any(op in expr for op in ("*", "/", "+", "-")):
+            return m.group(0)
+        # Skip plain negative/positive numbers without an infix arithmetic operator
+        if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", expr):
+            return m.group(0)
+        val = _safe_const_eval(expr)
         if val is None:
             return m.group(0)
         return f"{m.group(1)}{val:.8g}{m.group(3)}"
 
     cleaned = _ARITH_VALUE_RE.sub(_repl, raw)
     cleaned = _TRAILING_COMMA_RE.sub(r"\1", cleaned)
-    return cleaned
+    try:
+        json.loads(cleaned)
+        return cleaned
+    except json.JSONDecodeError:
+        return _TRAILING_COMMA_RE.sub(r"\1", _quote_unquoted_expr_values(cleaned))
 
 
 def extract_constraint_ledger(task_spec: dict[str, Any]) -> list[ConstraintPredicate]:
@@ -112,9 +138,9 @@ def extract_candidate_draft(raw_response: str | dict[str, Any]) -> CandidateDraf
     claims: list[QuantityClaim] = []
     design_vars: dict[str, Any] = {}
     pattern = re.compile(
-        r"(?P<var>[A-Za-z][A-Za-z0-9_]{1,31})\s*[:=]\s*"
-        r"(?P<val>[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*"
-        r"(?P<unit>[A-Za-z°ΔΩ%$/^*0-9_-]{0,20})"
+        r'"?(?P<var>[A-Za-z][A-Za-z0-9_]{1,31})"?\s*[:=]\s*'
+        r'(?P<val>[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*'
+        r'(?P<unit>[A-Za-z°ΔΩ%$/^*0-9_-]{0,20})'
     )
     for idx, match in enumerate(pattern.finditer(text)):
         var = match.group("var")

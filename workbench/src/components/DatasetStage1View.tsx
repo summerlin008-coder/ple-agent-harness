@@ -9,6 +9,32 @@ interface Props {
 export const DatasetStage1View: React.FC<Props> = ({ datasetStatus, officialRef }) => {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      {/* Reproducibility & Honest Evaluation Boundary Card */}
+      <div className="panel">
+        <div className="panel-header">
+          <div>
+            <h3 className="panel-title">Reproducibility Ledger &amp; Honest Evaluation Boundary</h3>
+            <p className="panel-subtitle">
+              Official PLE Dev Tasks Evaluated: 0/29 (
+              {datasetStatus?.official_dev_set_accessible_now
+                ? "HF connected locally"
+                : datasetStatus?.hf_gated_eval_yaml_http_status === 401
+                ? "Gated HTTP 401"
+                : "Probe unavailable"}
+              ) · Local Public Engineering Suite: 16/16
+            </p>
+          </div>
+          <span className="badge badge-info badge-compact">Strict Replay Ready</span>
+        </div>
+        <div className="panel-body">
+          <pre className="code-well" style={{ margin: 0 }}>{`# 1. Run 40+ deterministic unit, container-rollback & anti-hardcoding checks (no API key required)
+.venv/bin/pytest -v && .venv/bin/python scripts/verify_truth.py
+
+# 2. Enforce strict candidate/attempt/digest recalculation + verified SVG figure generation
+.venv/bin/python scripts/replay_saved_ablation.py --strict`}</pre>
+        </div>
+      </div>
+
       {/* Live Kaggle & HuggingFace Dataset Gate Probe */}
       <div className="panel">
         <div className="panel-header">
@@ -19,7 +45,13 @@ export const DatasetStage1View: React.FC<Props> = ({ datasetStatus, officialRef 
             </p>
           </div>
           <span className={`badge ${datasetStatus?.official_dev_set_accessible_now ? "badge-live" : "badge-sim"}`}>
-            {datasetStatus?.official_dev_set_accessible_now ? "HF DATASET ACCESSIBLE" : "GATED AUTH REQUIRED (HTTP 401)"}
+            {datasetStatus?.official_dev_set_accessible_now
+              ? "HF DATASET ACCESSIBLE"
+              : datasetStatus?.hf_gated_eval_yaml_http_status === 401
+              ? "GATED AUTH REQUIRED (HTTP 401)"
+              : datasetStatus
+              ? `HF GATE STATUS (${datasetStatus.hf_gated_eval_yaml_http_status ?? "UNAVAILABLE"})`
+              : "PROBE UNAVAILABLE"}
           </span>
         </div>
         <div className="panel-body">
