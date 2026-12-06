@@ -452,3 +452,303 @@ def test_identity_based_strict_non_regression_container_gate():
     assert not _is_better_container_state(
         cand_rep, 0, 0, False, best_state, predicates=preds, task_inputs={}, strict_non_regression=True
     )
+
+
+@pytest.mark.asyncio
+async def test_container_adapter_directory_deliverables_verify_nested_files(tmp_path):
+    from ple_checkable.models import CandidateDraft, ConstraintPredicate
+    from ple_checkable.ple_container_adapter import _verify_on_disk_deliverables
+
+    class DirFakeSession:
+        def __init__(self, workdir):
+            self.workdir = str(workdir)
+
+        async def exec(self, command):
+            import subprocess
+            proc = subprocess.run(command, shell=True, cwd=self.workdir, capture_output=True, text=True)
+            return {"exit_code": proc.returncode, "output": proc.stdout + proc.stderr}
+
+    sess = DirFakeSession(tmp_path)
+    pred = ConstraintPredicate(
+        id="DELIV_DIR",
+        source_span="phase1",
+        law_category="deliverable",
+        quantity="deliverable:app_output/",
+        unit="",
+        operator="present",
+        target_value="app_output/",
+    )
+
+    # Empty directory must fail closed
+    (tmp_path / "app_output").mkdir()
+    pres0, errs0 = await _verify_on_disk_deliverables(sess, [pred], CandidateDraft())
+    assert pres0 == [] and len(errs0) == 1
+
+    # Valid non-empty file inside directory passes
+    (tmp_path / "app_output" / "summary.json").write_text('{"V_total": 76.8}', encoding="utf-8")
+    pres1, errs1 = await _verify_on_disk_deliverables(
+        sess, [pred], CandidateDraft(design_variables={"V_total": 76.8})
+    )
+    assert pres1 == ["app_output/"] and errs1 == []
+
+    # Contradictory JSON inside directory fails closed
+    (tmp_path / "app_output" / "summary.json").write_text('{"V_total": 10.0}', encoding="utf-8")
+    pres2, errs2 = await _verify_on_disk_deliverables(
+        sess, [pred], CandidateDraft(design_variables={"V_total": 76.8})
+    )
+    assert pres2 == [] and any("json_contradicts_summary" in e for e in errs2)
+
+    # Non-trailing-slash deliverable named like a file rejects a directory; empty JSON fails closed
+    (tmp_path / "bad_dir.pdf").mkdir()
+    p_notslash = ConstraintPredicate(
+        id="DELIV_FILE", source_span="p", law_category="deliverable", quantity="deliverable:bad_dir.pdf", unit="", operator="present", target_value="bad_dir.pdf"
+    )
+    pres_f, errs_f = await _verify_on_disk_deliverables(sess, [p_notslash], CandidateDraft())
+    assert pres_f == [] and any("not_regular_file" in e for e in errs_f)
+
+    (tmp_path / "empty_obj.json").write_text("{}", encoding="utf-8")
+    p_ejson = ConstraintPredicate(
+        id="DELIV_JSON", source_span="p", law_category="deliverable", quantity="deliverable:empty_obj.json", unit="", operator="present", target_value="empty_obj.json"
+    )
+    pres_j, errs_j = await _verify_on_disk_deliverables(sess, [p_ejson], CandidateDraft())
+    assert pres_j == [] and any("empty_json_deliverable" in e for e in errs_j)
+
+
+@pytest.mark.asyncio
+async def test_restore_workspace_preserves_backup_on_recovery_fail_and_committed_feedback_on_rollback(tmp_path):
+    import glob
+    import shutil
+    from ple_checkable.ple_container_adapter import _restore_workspace, _snapshot_workspace
+
+    class SnapSession:
+        def __init__(self, workdir):
+            self.workdir = str(workdir)
+
+        async def exec(self, command):
+            import subprocess
+            proc = subprocess.run(command, shell=True, cwd=self.workdir, capture_output=True, text=True)
+            return {"exit_code": proc.returncode, "output": proc.stdout + proc.stderr}
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "good.txt").write_text("v1", encoding="utf-8")
+    sess = SnapSession(ws)
+    snap = str(tmp_path / "snap.tar")
+    assert await _snapshot_workspace(sess, snap) is True
+
+    before = set(glob.glob("/tmp/ple_restore_backup_*"))
+    ok = await _restore_workspace(sess, snap, inject_install_fail=True, inject_recovery_fail=True)
+    after = set(glob.glob("/tmp/ple_restore_backup_*"))
+    created = after - before
+    try:
+        assert ok is False
+        assert len(created) == 1
+        bak_dir = pathlib.Path(next(iter(created)))
+        assert (bak_dir / "good.txt").read_text(encoding="utf-8") == "v1"
+    finally:
+        for p in created:
+            shutil.rmtree(p, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_solve_container_task_sends_committed_feedback_after_rollback(tmp_path, monkeypatch):
+    import ple_checkable.ple_container_adapter as pca
+    from ple_checkable.models import HardGateStatus, VerificationFinding, VerificationReport
+
+    class FakeContainerSess:
+        def __init__(self, workdir):
+            self.workdir = str(workdir)
+            self.instruction = "Design within x <= 10."
+            self.final_message = ""
+            self.logs = []
+
+        def time_left(self):
+            return 600.0
+
+        async def log(self, msg):
+            self.logs.append(msg)
+
+        async def exec(self, command):
+            import subprocess
+            proc = subprocess.run(command, shell=True, cwd=self.workdir, capture_output=True, text=True)
+            return {"exit_code": proc.returncode, "output": proc.stdout + proc.stderr}
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "out.txt").write_text("v1", encoding="utf-8")
+    sess = FakeContainerSess(ws)
+
+    seen_repair_prompts: list[str] = []
+    call_idx = 0
+
+    async def fake_loop(client, session, messages, tools, wrap_up_sec, *, read_only=False, final=False):
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return '```json\n{"constraints":[{"id":"C1","quantity":"x","unit":"m","operator":"<=","target_value":10.0,"law_category":"bound"}]}\n```'
+        last_user = messages[-1]["content"]
+        if "Targeted Repair Round" in last_user:
+            seen_repair_prompts.append(last_user)
+            return f"repair_attempt_{len(seen_repair_prompts)}"
+        return "initial_draft"
+
+    def _rep(passed_count: int) -> VerificationReport:
+        f1 = VerificationFinding(
+            predicate_id="P1",
+            step_id="S1",
+            law_category="bound",
+            hard_or_soft="hard",
+            status=HardGateStatus.PASS if passed_count >= 1 else HardGateStatus.FAIL,
+            expected="<= 10",
+            observed="5",
+            message="check p1",
+        )
+        f2 = VerificationFinding(
+            predicate_id="P2",
+            step_id="S2",
+            law_category="bound",
+            hard_or_soft="hard",
+            status=HardGateStatus.PASS if passed_count == 2 else HardGateStatus.FAIL,
+            expected="<= 10",
+            observed="12",
+            message="check p2",
+        )
+        findings = [f1, f2]
+        return VerificationReport(
+            candidate_hash=f"hash_{passed_count}",
+            all_hard_passed=(passed_count == 2),
+            hard_passed=passed_count,
+            hard_total=2,
+            soft_passed=0,
+            soft_total=0,
+            unknown_count=0,
+            total_normalized_residual=float(2 - passed_count),
+            constraint_fraction_p=passed_count / 2.0,
+            hard_gate_G=1 if passed_count == 2 else 0,
+            findings=findings,
+            conflicts=[f for f in findings if f.status != HardGateStatus.PASS],
+            preserved_steps=[f.step_id for f in findings if f.status == HardGateStatus.PASS],
+            violated_steps=[f.step_id for f in findings if f.status != HardGateStatus.PASS],
+        )
+
+    ver_idx = 0
+
+    async def fake_verify(*args, **kwargs):
+        nonlocal ver_idx
+        ver_idx += 1
+        if ver_idx == 1:
+            return (False, "COMMITTED_FEEDBACK_V1", _rep(1), 1, 0)
+        if ver_idx == 2:
+            # Regresses from hard_passed=1 down to hard_passed=0 -> triggers rollback!
+            return (False, "REJECTED_FEEDBACK_V2", _rep(0), 0, 1)
+        return (True, "", _rep(2), 1, 0)
+
+    monkeypatch.setattr(pca, "_build_container_openai_client", lambda: object())
+    monkeypatch.setattr(pca, "_run_agent_loop", fake_loop)
+    monkeypatch.setattr(pca, "_run_verification_pass", fake_verify)
+
+    final_msg = await pca.solve_container_task(sess)
+    assert "repair_attempt_2" in final_msg
+    assert len(seen_repair_prompts) == 2
+    assert "COMMITTED_FEEDBACK_V1" in seen_repair_prompts[0]
+    assert "COMMITTED_FEEDBACK_V1" in seen_repair_prompts[1]
+    assert "REJECTED_FEEDBACK_V2" not in seen_repair_prompts[1]
+    assert "rolled back" in seen_repair_prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_solve_container_task_restores_committed_workspace_on_loop_exception_and_list_files_confined(tmp_path, monkeypatch):
+    import ple_checkable.ple_container_adapter as pca
+    from ple_checkable.models import HardGateStatus, VerificationFinding, VerificationReport
+
+    class ErrSess:
+        def __init__(self, workdir):
+            self.workdir = str(workdir)
+            self.instruction = "Write good deliverable."
+            self.final_message = ""
+            self.logs = []
+
+        def time_left(self):
+            return 600.0
+
+        async def log(self, msg):
+            self.logs.append(msg)
+
+        async def exec(self, command):
+            import subprocess
+            proc = subprocess.run(command, shell=True, cwd=self.workdir, capture_output=True, text=True)
+            return {"exit_code": proc.returncode, "output": proc.stdout + proc.stderr}
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "deliverable.txt").write_text("COMMITTED_GOOD_V1", encoding="utf-8")
+    sess = ErrSess(ws)
+
+    # Confined list_files blocks reading outside workdir (real directory AND symlink parent)
+    out_esc = await pca._run_container_tool(
+        sess,
+        {"name": "list_files", "arguments": json.dumps({"directory": str(tmp_path)})},
+        read_only=True,
+    )
+    assert "path_escapes_workdir" in out_esc
+    out_sym = await pca._run_container_tool(
+        sess,
+        {"name": "list_files", "arguments": json.dumps({"directory": "/etc"})},
+        read_only=True,
+    )
+    assert ("symlink_rejected" in out_sym) or ("path_escapes_workdir" in out_sym)
+
+    call_n = 0
+
+    async def fake_loop(client, session, messages, tools, wrap_up_sec, *, read_only=False, final=False):
+        nonlocal call_n
+        call_n += 1
+        if call_n == 1:
+            return '```json\n{"constraints":[{"id":"C1","quantity":"x","unit":"m","operator":"<=","target_value":10.0,"law_category":"bound"}]}\n```'
+        if call_n == 2:
+            return "committed_v1_summary"
+        # Corrupt workspace on disk during round 1 repair BEFORE crashing!
+        (ws / "deliverable.txt").write_text("DIRTY_ABORTED_PATCH", encoding="utf-8")
+        (ws / "uncommitted_junk.txt").write_text("SHOULD_NOT_SURVIVE", encoding="utf-8")
+        raise RuntimeError("mid_repair_crash")
+
+    f1 = VerificationFinding(
+        predicate_id="C1", step_id="S1", law_category="bound", hard_or_soft="hard",
+        status=HardGateStatus.FAIL, expected="<= 10", observed="12", message="fail c1"
+    )
+    rep1 = VerificationReport(
+        candidate_hash="h1", all_hard_passed=False, hard_passed=0, hard_total=1,
+        soft_passed=0, soft_total=0, unknown_count=0, total_normalized_residual=1.0,
+        constraint_fraction_p=0.0, hard_gate_G=0, findings=[f1], conflicts=[f1],
+        preserved_steps=[], violated_steps=["S1"],
+    )
+
+    async def fake_verify(*args, **kwargs):
+        return (False, "FIX_C1", rep1, 1, 0)
+
+    monkeypatch.setattr(pca, "_build_container_openai_client", lambda: object())
+    monkeypatch.setattr(pca, "_run_agent_loop", fake_loop)
+    monkeypatch.setattr(pca, "_run_verification_pass", fake_verify)
+
+    final_msg = await pca.solve_container_task(sess)
+    assert "committed_v1_summary" in final_msg
+    assert "best_effort_unverified" in final_msg
+    assert "loop_exception:RuntimeError" in final_msg
+    # Dirty patch files MUST be rolled back cleanly!
+    assert (ws / "deliverable.txt").read_text(encoding="utf-8") == "COMMITTED_GOOD_V1"
+    assert not (ws / "uncommitted_junk.txt").exists()
+
+    # Round 4 invariants: tampered archive detected before restore + parse_extracted_phase1 type checks
+    preds, _, errs = pca.parse_extracted_phase1('{"deliverables":[{"name":"no_path"}],"conservation_laws":{"bad":true}}')
+    assert len(errs) >= 2 and preds == []
+    snap_digs: dict[str, str] = {}
+    snap_p = str(tmp_path / "tamper.tar")
+    assert await pca._snapshot_workspace(sess, snap_p, digest_out=snap_digs)
+    assert len(snap_digs.get("tar_sha256", "")) == 64 and len(snap_digs.get("tree_sha256", "")) == 64
+    pathlib.Path(snap_p).write_bytes(b"TAMPERED")
+    assert await pca._restore_workspace(
+        sess,
+        snap_p,
+        expected_tar_sha256=snap_digs["tar_sha256"],
+        expected_tree_sha256=snap_digs["tree_sha256"],
+    ) is False

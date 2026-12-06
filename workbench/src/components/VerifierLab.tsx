@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from "react";
-import type { ConflictCertificate, SuiteTask, VerificationReport } from "../types";
+import React, { useEffect, useRef, useState } from "react";
+import type { ConflictCertificate, RoutingBox, SuiteTask, VerificationReport } from "../types";
+import { CorridorElevationSvg } from "./CorridorElevationSvg";
 
 interface Props {
   suiteTasks: SuiteTask[];
@@ -14,7 +15,7 @@ interface VerifyResponse {
 
 const PRESETS: Record<string, { label: string; taskId: string; payload: Record<string, unknown> }> = {
   cantilever_unit_slip: {
-    label: "Factor-of-12 ft/in Slip (Cantilever Beam)",
+    label: "Factor-of-12 ft/in Slip",
     taskId: "struct-seismic-cantilever-beam",
     payload: {
       claims: [
@@ -46,7 +47,7 @@ const PRESETS: Record<string, { label: string; taskId: string; payload: Record<s
     },
   },
   mep_clash: {
-    label: "3D MEP AABB Clash with Sprinkler Branch",
+    label: "3D MEP AABB Clash",
     taskId: "mech-mep-routing-no-clash",
     payload: {
       claims: [
@@ -63,7 +64,7 @@ const PRESETS: Record<string, { label: string; taskId: string; payload: Record<s
     },
   },
   mep_clean: {
-    label: "Compliant 3D MEP Corridor Route (0.15m+ Clearance)",
+    label: "3D MEP Clean Clearance",
     taskId: "mech-mep-routing-no-clash",
     payload: {
       claims: [
@@ -79,6 +80,19 @@ const PRESETS: Record<string, { label: string; taskId: string; payload: Record<s
       deliverables_written: ["output/mep_routing.json"],
     },
   },
+  pressure_gauge_trap: {
+    label: "Gauge vs Absolute Pressure Trap",
+    taskId: "mech-pressure-vessel-relief",
+    payload: {
+      claims: [
+        { step_id: "S1", variable: "P_des_psia", value: 150.0, unit: "psig", pressure_mode: "gauge" },
+        { step_id: "S2", variable: "t_req_in", value: 0.2451, unit: "in" },
+        { step_id: "S3", variable: "t_nom_in", value: 0.250, unit: "in" },
+      ],
+      design_variables: { P_des_psia: 150.0, t_req_in: 0.2451, t_nom_in: 0.250 },
+      deliverables_written: ["output/vessel_ug27.json"],
+    },
+  },
 };
 
 export const VerifierLab: React.FC<Props> = ({ suiteTasks }) => {
@@ -88,10 +102,13 @@ export const VerifierLab: React.FC<Props> = ({ suiteTasks }) => {
     JSON.stringify(PRESETS.cantilever_unit_slip.payload, null, 2)
   );
   const [result, setResult] = useState<VerifyResponse | null>(null);
+  const [verifiedSnapshot, setVerifiedSnapshot] = useState<{ taskId: string; jsonText: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const reqSeqRef = useRef(0);
 
   const runVerification = async (targetTaskId = taskId, rawJson = jsonText) => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -102,19 +119,33 @@ export const VerifierLab: React.FC<Props> = ({ suiteTasks }) => {
         body: JSON.stringify({ task_id: targetTaskId, candidate: parsed }),
       });
       const data = await res.json();
+      if (seq !== reqSeqRef.current) return;
       if (!res.ok) {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
       setResult(data);
+      setVerifiedSnapshot({ taskId: targetTaskId, jsonText: rawJson });
     } catch (err) {
+      if (seq !== reqSeqRef.current) return;
+      setResult(null);
+      setVerifiedSnapshot(null);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
+  const isStale =
+    verifiedSnapshot !== null &&
+    (verifiedSnapshot.taskId !== taskId || verifiedSnapshot.jsonText !== jsonText);
+
   useEffect(() => {
-    void runVerification(PRESETS.cantilever_unit_slip.taskId, JSON.stringify(PRESETS.cantilever_unit_slip.payload, null, 2));
+    void runVerification(
+      PRESETS.cantilever_unit_slip.taskId,
+      JSON.stringify(PRESETS.cantilever_unit_slip.payload, null, 2)
+    );
   }, []);
 
   const handlePresetChange = (key: string) => {
@@ -127,6 +158,15 @@ export const VerifierLab: React.FC<Props> = ({ suiteTasks }) => {
   };
 
   const activeSpec = suiteTasks.find((t) => t.id === taskId);
+  let liveBoxes: RoutingBox[] = [];
+  try {
+    const parsedPreview = JSON.parse(jsonText);
+    if (Array.isArray(parsedPreview?.routing_boxes)) {
+      liveBoxes = parsedPreview.routing_boxes;
+    }
+  } catch {
+    liveBoxes = [];
+  }
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -138,11 +178,12 @@ export const VerifierLab: React.FC<Props> = ({ suiteTasks }) => {
               Mutate any unit, formula, or 3D bounding-box coordinate and run ple_checkable.verifier in real time
             </p>
           </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             {Object.entries(PRESETS).map(([k, p]) => (
               <button
                 key={k}
                 type="button"
+                aria-pressed={presetKey === k}
                 className={`chip ${presetKey === k ? "active" : ""}`}
                 onClick={() => handlePresetChange(k)}
               >
@@ -159,6 +200,7 @@ export const VerifierLab: React.FC<Props> = ({ suiteTasks }) => {
                 <label style={{ fontWeight: 600, fontSize: 12.5 }}>Target Suite Task</label>
                 <select
                   className="select-pill"
+                  aria-label="Target Suite Task"
                   value={taskId}
                   onChange={(e) => setTaskId(e.target.value)}
                 >
@@ -171,11 +213,12 @@ export const VerifierLab: React.FC<Props> = ({ suiteTasks }) => {
               </div>
               {activeSpec && (
                 <p style={{ fontSize: 12, color: "#526071", margin: "0 0 10px" }}>
-                  {activeSpec.prompt}
+                  {activeSpec.prompt.replace(/`/g, "")}
                 </p>
               )}
               <textarea
                 className="textarea-well"
+                aria-label="Candidate JSON payload"
                 value={jsonText}
                 onChange={(e) => setJsonText(e.target.value)}
               />
@@ -188,13 +231,46 @@ export const VerifierLab: React.FC<Props> = ({ suiteTasks }) => {
                 >
                   {loading ? "Verifying..." : "Run Deterministic Verifier"}
                 </button>
-                {error && <span style={{ color: "#c5221f", fontSize: 12 }}>{error}</span>}
+                <span role="status" aria-live="polite" style={{ fontSize: 12, color: error ? "#c5221f" : "#526071" }}>
+                  {loading
+                    ? "Running live Python physics verifier..."
+                    : error
+                    ? `Verification failed: ${error}`
+                    : result
+                    ? `Verified ${result.verification.hard_passed}/${result.verification.hard_total} hard constraints (G=${result.ple_score.G}, s=${result.ple_score.s.toFixed(4)})`
+                    : ""}
+                </span>
               </div>
             </div>
 
-            <div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {(liveBoxes.length > 0 || (activeSpec?.obstacles && activeSpec.obstacles.length > 0)) && (
+                <CorridorElevationSvg
+                  obstacles={activeSpec?.obstacles || []}
+                  routingBoxes={liveBoxes}
+                  clearanceM={Number(activeSpec?.given?.clearance_m ?? 0.15)}
+                  title="Live 3D AABB Corridor Geometry Preview"
+                />
+              )}
+
               {result ? (
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  {isStale && (
+                    <div
+                      role="status"
+                      style={{
+                        background: "#fef7e0",
+                        border: "1px solid #f5d67b",
+                        borderRadius: 6,
+                        padding: "8px 10px",
+                        fontSize: 12,
+                        color: "#7c4700",
+                        fontWeight: 600,
+                      }}
+                    >
+                      Stale Result: task or JSON modified since last verification — click Run Deterministic Verifier to re-verify.
+                    </div>
+                  )}
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
                     <span className={`badge ${result.verification.all_hard_passed ? "badge-live" : "badge-fail"}`}>
                       {result.verification.all_hard_passed ? "ALL HARD CONSTRAINTS PASS" : "VIOLATIONS DETECTED"}
@@ -207,13 +283,13 @@ export const VerifierLab: React.FC<Props> = ({ suiteTasks }) => {
                   {result.conflict_certificate ? (
                     <div>
                       <div style={{ fontSize: 12, fontWeight: 600, color: "#0b57d0", marginBottom: 4 }}>
-                        Generated ConflictCertificate (Sent to Targeted Repair Loop)
+                        Generated ConflictCertificate (Diagnostic Preview)
                       </div>
                       <pre className="code-well" style={{ margin: 0 }}>
                         {result.conflict_certificate.repair_instruction.replace(/`/g, "")}
                       </pre>
                     </div>
-                  ) : (
+                  ) : result.verification.all_hard_passed && result.verification.unknown_count === 0 ? (
                     <div
                       style={{
                         background: "#e6f4ea",
@@ -224,9 +300,15 @@ export const VerifierLab: React.FC<Props> = ({ suiteTasks }) => {
                         color: "#137333",
                       }}
                     >
-                      All physical invariants, dimensional checks, and clearance bounds verified with positive margins. Zero repair rounds needed.
+                      All hard physical invariants, dimensional checks, and clearance bounds verified (G=1, unknown=0).
                     </div>
+                  ) : (
+                    <div className="code-well">No repair certificate returned; inspect individual table findings below.</div>
                   )}
+                </div>
+              ) : error ? (
+                <div style={{ background: "#fce8e6", border: "1px solid #f4b7b2", borderRadius: 6, padding: 12, fontSize: 12.5, color: "#a50e0e" }}>
+                  Verification error: {error}
                 </div>
               ) : (
                 <div style={{ color: "#526071" }}>Run the verifier to inspect signed margins and certificates.</div>

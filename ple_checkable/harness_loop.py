@@ -95,8 +95,10 @@ def extract_task_inputs(task_spec: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_task_prompt(task_spec: dict[str, Any]) -> str:
-    """Formats a self-contained engineering prompt from a benchmark task spec."""
-    given = json.dumps(task_spec.get("given") or {}, indent=2)
+    """Formats a self-contained engineering prompt aligned with canonical `extract_task_inputs`."""
+    ti = extract_task_inputs(task_spec)
+    given = json.dumps(ti.get("given") or {}, indent=2)
+    laws = ti.get("conservation_laws") or []
     constraints = json.dumps(
         [
             {
@@ -114,8 +116,19 @@ def build_task_prompt(task_spec: dict[str, Any]) -> str:
     )
     required_vars = task_spec.get("required_variables") or []
     deliverables = task_spec.get("deliverables") or []
-    obstacles = task_spec.get("obstacles") or []
+    obstacles = ti.get("obstacles") or []
+    constants = ti.get("known_constants") or {}
     obj = task_spec.get("objective") or {}
+    extra_laws = (
+        f"\nGoverning Conservation & Balance Laws:\n{json.dumps(laws, indent=2)}"
+        if laws
+        else ""
+    )
+    extra_consts = (
+        f"\nKnown Physical Constants:\n{json.dumps(constants, indent=2)}"
+        if constants
+        else ""
+    )
     extra_obstacles = (
         f"\nFixed Obstacles (3D AABB coordinates in m):\n{json.dumps(obstacles, indent=2)}"
         if obstacles
@@ -126,14 +139,15 @@ def build_task_prompt(task_spec: dict[str, Any]) -> str:
         obj_note = (
             f"\nOptimization Objective (secondary to satisfying ALL hard constraints): "
             f"{obj.get('kind', 'minimize')} `{obj['variable']}` as tightly as feasible "
-            f"(naive baseline: {obj.get('naive')}; target near optimal ~ {obj.get('optimal')} while keeping 100% hard-gate compliance)."
+            f"(while keeping 100% hard-gate compliance)."
         )
     return (
         f"Title: {task_spec['title']}\n"
         f"Discipline: {task_spec['domain']}\n\n"
         f"Problem Statement:\n{task_spec['prompt']}\n\n"
         f"Given Inputs (immutable):\n{given}\n\n"
-        f"Governing Constraints & Required Output Units:\n{constraints}\n\n"
+        f"Governing Constraints & Required Output Units:\n{constraints}"
+        f"{extra_laws}{extra_consts}\n\n"
         f"Required Output Variable Names (must appear in claims or design_variables): {required_vars}\n"
         f"Requested Deliverable Paths (include in deliverables_written): {deliverables}"
         f"{extra_obstacles}{obj_note}\n\n"
@@ -268,14 +282,39 @@ def merge_candidate_patch(incumbent: CandidateDraft, patch: CandidateDraft) -> C
 
     merged_design = dict(incumbent.design_variables)
     merged_design.update(patch.design_variables)
+    patch_dv_keys = set(patch.design_variables.keys())
 
-    merged_claims = {c.variable: c.model_copy(deep=True) for c in incumbent.claims}
+    # Preserve pre-existing duplicate claims in incumbent AND intra-patch duplicates cleanly
+    patch_claims_by_var: dict[str, list[QuantityClaim]] = {}
     for c in patch.claims:
-        merged_claims[c.variable] = c.model_copy(deep=True)
-    # Keep claims synced to updated design_variables so stale Attempt-1 values never shadow repairs
-    for k, v in merged_design.items():
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and k in merged_claims:
-            merged_claims[k].value = float(v)
+        patch_claims_by_var.setdefault(c.variable, []).append(c.model_copy(deep=True))
+
+    merged_claims_by_var: dict[str, list[QuantityClaim]] = {}
+    for c in incumbent.claims:
+        merged_claims_by_var.setdefault(c.variable, []).append(c.model_copy(deep=True))
+    for var_name, c_list in patch_claims_by_var.items():
+        merged_claims_by_var[var_name] = c_list
+        # Only propagate claims-only fixes into design_variables when patch omitted that variable from design_variables
+        if len(c_list) == 1 and var_name not in patch_dv_keys and c_list[0].value is not None:
+            merged_design[var_name] = float(c_list[0].value)
+            if c_list[0].unit:
+                merged_design[f"{var_name}_unit"] = c_list[0].unit
+
+    # Only sync design_variables into inherited incumbent claims (k NOT explicitly claimed in patch.claims)
+    # so raw patch contradictions between patch.claims[k] and patch.design_variables[k] remain intact!
+    patch_claim_vars = set(patch_claims_by_var.keys())
+    for k in patch_dv_keys:
+        if k.endswith("_unit") or k in patch_claim_vars:
+            continue
+        v = merged_design.get(k)
+        c_list = merged_claims_by_var.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and c_list and len(c_list) == 1:
+            dv_unit = str(patch.design_variables.get(f"{k}_unit") or "")
+            if dv_unit:
+                c_list[0].unit = dv_unit
+            c_list[0].value = float(v)
+
+    merged_claims = [c for c_list in merged_claims_by_var.values() for c in c_list]
 
     merged_boxes = _merge_routing_boxes(incumbent.routing_boxes, patch.routing_boxes)
     merged_deliverables = sorted(
@@ -285,7 +324,7 @@ def merge_candidate_patch(incumbent: CandidateDraft, patch: CandidateDraft) -> C
     merged_final = {**incumbent.final_answer, **patch.final_answer}
 
     return CandidateDraft(
-        claims=list(merged_claims.values()),
+        claims=merged_claims,
         design_variables=merged_design,
         routing_boxes=merged_boxes,
         deliverables_written=merged_deliverables,
@@ -384,7 +423,7 @@ async def run_harness_arm(
 
     accepted_messages = [*base_messages, {"role": "assistant", "content": resp1.content}]
     blind_messages = list(accepted_messages)
-    last_rollback_note = ""
+    rejected_notes: list[str] = []
 
     for step in range(2, effective_budget + 1):
         elapsed = time.monotonic() - start_ts
@@ -394,20 +433,21 @@ async def run_harness_arm(
             break
 
         cert: ConflictCertificate | None = None
+        hist_messages = accepted_messages if (is_checkable_arm and use_rollback) else blind_messages
         if arm == "blind_retry" or not use_certificates:
             followup = (
                 "Review your engineering solution critically from scratch. "
                 "Check all calculations, unit conversions, conservation equations, "
                 "and constraints, and provide your improved JSON solution."
             )
-            call_messages = [*blind_messages, {"role": "user", "content": followup}]
+            call_messages = [*hist_messages, {"role": "user", "content": followup}]
         elif incumbent_report.all_hard_passed and task_spec.get("objective"):
             obj = task_spec["objective"]
             obj_var = obj["variable"]
             followup = (
                 f"All hard constraints PASS (G=1), but optimization objective `{obj_var}` is currently suboptimal "
-                f"(normalized objective O'={incumbent_o_prime:.3f} vs target ~ {obj.get('optimal')}).\n"
-                f"Bounded Optimization Round {step - 1}: {obj.get('kind', 'minimize')} `{obj_var}` toward {obj.get('optimal')} "
+                f"(normalized objective O'={incumbent_o_prime:.3f}).\n"
+                f"Bounded Optimization Round {step - 1}: {obj.get('kind', 'minimize')} `{obj_var}` further "
                 f"while preserving ALL hard constraints, conservation laws, and deliverables.\n"
                 "Return updated JSON with patched `claims`, `design_variables`, `routing_boxes`, and `final_answer`."
             )
@@ -422,9 +462,12 @@ async def run_harness_arm(
                 required_variables=list(task_spec.get("required_variables") or []),
                 present_variables=present_vars,
                 task_inputs=task_inputs,
+                predicates=predicates,
+                draft=incumbent_draft,
             )
+            rollback_prefix = "\n".join(rejected_notes[-2:])
             followup = (
-                (f"{last_rollback_note}\n\n" if last_rollback_note else "")
+                (f"{rollback_prefix}\n\n" if rollback_prefix else "")
                 + cert.repair_instruction
             )
             call_messages = [*accepted_messages, {"role": "user", "content": followup}]
@@ -524,12 +567,12 @@ async def run_harness_arm(
                 {"role": "user", "content": followup},
                 {"role": "assistant", "content": resp.content},
             ]
-            last_rollback_note = ""
+            rejected_notes.clear()
         else:
-            # Restore accepted context cleanly while warning against repeating the rejected mutation
-            last_rollback_note = (
+            # Restore accepted context cleanly while warning against repeating rejected mutations
+            rejected_notes.append(
                 f"[Previous proposal `{candidate_report.candidate_hash}` was ROLLED BACK to accepted parent `{parent_hash}`: "
-                f"{rollback_reason}]"
+                f"{rollback_reason} Do NOT repeat those values.]"
             )
 
         blind_messages = [

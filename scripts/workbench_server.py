@@ -35,6 +35,14 @@ def _load_available_reports() -> dict[str, Any]:
     return reports
 
 
+def _load_official_dev_eval() -> dict[str, Any] | None:
+    for name in ("official_ple_dev_eval.json", "official_ple_dev_gate.json"):
+        p = RESULTS_DIR / name
+        if p.exists():
+            return json.loads(p.read_text(encoding="utf-8"))
+    return None
+
+
 class WorkbenchHandler(SimpleHTTPRequestHandler):
     """Serves API endpoints and built Workbench static assets."""
 
@@ -77,7 +85,9 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             self._send_json(load_official_dev_reference())
             return
         if parsed.path == "/api/dataset-status":
-            self._send_json(probe_dataset_access())
+            status = probe_dataset_access()
+            status["official_dev_eval"] = _load_official_dev_eval()
+            self._send_json(status)
             return
 
         # Serve static React build from workbench/dist

@@ -197,3 +197,65 @@ async def test_coupled_closure_repair_permits_downstream_revelation_and_fixes_in
     assert attempts[2].verification is not None and attempts[2].verification.all_hard_passed
     assert final_draft.design_variables["flow_cfm"] == 30000.0
 
+
+def test_merge_candidate_patch_preserves_claims_only_updates_and_prompt_includes_laws():
+    from ple_checkable.models import CandidateDraft, QuantityClaim
+    from ple_checkable.harness_loop import build_task_prompt, merge_candidate_patch
+
+    inc = CandidateDraft(
+        claims=[QuantityClaim(step_id="S1", variable="x_val", value=5.0, unit="m")],
+        design_variables={"x_val": 5.0},
+    )
+    claims_only_patch = CandidateDraft(
+        claims=[QuantityClaim(step_id="S1", variable="x_val", value=12.0, unit="m")]
+    )
+    merged = merge_candidate_patch(inc, claims_only_patch)
+    assert merged.design_variables["x_val"] == 12.0
+    assert merged.claims[0].value == 12.0
+
+    prompt = build_task_prompt(
+        {
+            "title": "Law prompt parity",
+            "domain": "structural",
+            "prompt": "Solve carefully.",
+            "task_inputs": {
+                "given": {"L": {"value": 10.0, "unit": "m"}},
+                "conservation_laws": [{"id": "LAW_EQ", "kind": "expression_equality", "lhs": "a", "rhs": "b"}],
+            },
+            "constraints": [],
+        }
+    )
+    assert "LAW_EQ" in prompt
+    assert '"L"' in prompt
+
+    # Untouched multi-unit incumbent (design=1000 lbf, claim=1 kip) MUST NOT be corrupted when patching another var!
+    inc_multi = CandidateDraft(
+        claims=[
+            QuantityClaim(step_id="S1", variable="F_load", value=1.0, unit="kip"),
+            QuantityClaim(step_id="S2", variable="other_m", value=2.0, unit="m"),
+        ],
+        design_variables={"F_load": 1000.0, "F_load_unit": "lbf", "other_m": 2.0},
+    )
+    unrelated_patch = CandidateDraft(design_variables={"other_m": 4.0})
+    merged_multi = merge_candidate_patch(inc_multi, unrelated_patch)
+    f_claim = next(c for c in merged_multi.claims if c.variable == "F_load")
+    assert f_claim.value == 1.0 and f_claim.unit == "kip"
+    assert merged_multi.design_variables["F_load"] == 1000.0
+    assert merged_multi.design_variables["other_m"] == 4.0
+
+    # Contradictory raw patch claims + claim-vs-design contradiction MUST NOT be masked during merge!
+    from ple_checkable.verifier import verify_candidate
+    from ple_checkable.models import ConstraintPredicate
+
+    contradicting_patch = CandidateDraft(
+        claims=[QuantityClaim(step_id="S1", variable="other_m", value=3.0, unit="m")],
+        design_variables={"other_m": 99.0, "other_m_unit": "m"},
+    )
+    merged_contra = merge_candidate_patch(inc_multi, contradicting_patch)
+    rep_contra = verify_candidate(
+        merged_contra,
+        [ConstraintPredicate(id="P_O", source_span="s", law_category="boundary", quantity="other_m", unit="m", operator=">=", target_value=1.0)],
+        {},
+    )
+    assert not rep_contra.all_hard_passed and any(f.predicate_id == "CONSISTENCY_other_m" for f in rep_contra.conflicts)
+

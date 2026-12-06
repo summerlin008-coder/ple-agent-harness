@@ -1,4 +1,4 @@
-import React, { useRef } from "react";
+import React, { useRef, useState } from "react";
 import type { EvaluationReport, PairedTaskComparison } from "../types";
 
 interface Props {
@@ -7,10 +7,15 @@ interface Props {
 
 export const ScoreCostChart: React.FC<Props> = ({ report }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const [hoveredArm, setHoveredArm] = useState<string | null>(null);
+  const [pinnedArm, setPinnedArm] = useState<string | null>(null);
+  const [disciplineView, setDisciplineView] = useState<"score" | "solved">("score");
+  const inspectedArm = pinnedArm || hoveredArm;
+
   const arms = [
-    { key: "direct_answer", short: "Direct", color: "#64748b", pos: "bottom" as const },
-    { key: "blind_retry", short: "Blind Retry", color: "#b06000", pos: "bottom" as const },
-    { key: "checkable_harness", short: "Checkable", color: "#0b57d0", pos: "top" as const },
+    { key: "direct_answer", short: "Direct", color: "#64748b" },
+    { key: "blind_retry", short: "Blind Retry", color: "#b06000" },
+    { key: "checkable_harness", short: "Checkable", color: "#0b57d0" },
   ];
 
   const handleExportSvg = () => {
@@ -32,17 +37,17 @@ export const ScoreCostChart: React.FC<Props> = ({ report }) => {
     .filter((item) => Boolean(item.m));
 
   const w = 680;
-  const h = 264;
+  const h = 276;
   const padL = 52;
   const padR = 32;
-  const padT = 34;
-  const padB = 44;
+  const padT = 36;
+  const padB = 46;
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
 
   const maxCost = Math.max(
     0.005,
-    ...metricsList.map((d) => d.m.total_cost_usd * 1.22)
+    ...metricsList.map((d) => d.m.total_cost_usd * 1.24)
   );
   const xPos = (cost: number) => padL + (cost / maxCost) * plotW;
   const yPos = (score: number) => padT + (1 - Math.max(0, Math.min(1, score))) * plotH;
@@ -52,14 +57,26 @@ export const ScoreCostChart: React.FC<Props> = ({ report }) => {
     const rows = report.paired_tasks.filter((t) => t.domain === dom);
     const mean = (fn: (r: PairedTaskComparison) => number) =>
       rows.length ? rows.reduce((s, r) => s + fn(r), 0) / rows.length : 0;
+    const solvedRate = (fn: (r: PairedTaskComparison) => boolean) =>
+      rows.length ? rows.filter(fn).length / rows.length : 0;
     return {
       domain: dom,
       count: rows.length,
-      direct: mean((r) => r.direct_answer.official_score),
-      blind: mean((r) => r.blind_retry.official_score),
-      harness: mean((r) => r.checkable_harness.official_score),
+      direct: disciplineView === "score" ? mean((r) => r.direct_answer.official_score) : solvedRate((r) => r.direct_answer.final_passed),
+      blind: disciplineView === "score" ? mean((r) => r.blind_retry.official_score) : solvedRate((r) => r.blind_retry.final_passed),
+      harness: disciplineView === "score" ? mean((r) => r.checkable_harness.official_score) : solvedRate((r) => r.checkable_harness.final_passed),
+      harnessSolved: rows.filter((r) => r.checkable_harness.final_passed).length,
+      blindSolved: rows.filter((r) => r.blind_retry.final_passed).length,
     };
   });
+
+  const harnessArm = report.arms.checkable_harness;
+  const blindArm = report.arms.blind_retry;
+  const scoreLiftVsBlind = harnessArm && blindArm ? harnessArm.mean_score - blindArm.mean_score : 0;
+  const costDeltaPct =
+    harnessArm && blindArm && blindArm.total_cost_usd > 0
+      ? ((harnessArm.total_cost_usd - blindArm.total_cost_usd) / blindArm.total_cost_usd) * 100
+      : null;
 
   return (
     <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 16 }}>
@@ -79,7 +96,7 @@ export const ScoreCostChart: React.FC<Props> = ({ report }) => {
         </div>
         <div className="panel-body">
           <svg ref={svgRef} viewBox={`0 0 ${w} ${h}`} style={{ width: "100%", height: "auto", display: "block" }}>
-            <text x={padL} y={14} fontSize={9} fill="#64748b">
+            <text x={padL} y={14} fontSize={9.5} fill="#526071">
               Provenance: {report.provenance} · Model: {report.model} · Checker v{report.checker_version}
             </text>
             <rect
@@ -90,9 +107,14 @@ export const ScoreCostChart: React.FC<Props> = ({ report }) => {
               fill="#e6f4ea"
               fillOpacity={0.45}
             />
-            <text x={padL + plotW * 0.56 - 6} y={padT + 14} textAnchor="end" fontSize={9.5} fontWeight={600} fill="#137333">
+            <text x={padL + plotW * 0.56 - 8} y={padT + 14} textAnchor="end" fontSize={9.5} fontWeight={700} fill="#137333">
               HIGH ACCURACY / LOW COST
             </text>
+            {harnessArm && blindArm && (
+              <text x={w - padR - 4} y={padT + 14} textAnchor="end" fontSize={10} fontWeight={700} fill="#0b57d0" className="tabular">
+                {scoreLiftVsBlind >= 0 ? "+" : ""}{scoreLiftVsBlind.toFixed(3)} score · {costDeltaPct !== null ? `${costDeltaPct.toFixed(1)}%` : "N/A"} cost vs Blind
+              </text>
+            )}
 
             {[0, 0.25, 0.5, 0.75, 1.0].map((tick) => {
               const y = yPos(tick);
@@ -146,31 +168,49 @@ export const ScoreCostChart: React.FC<Props> = ({ report }) => {
               />
             )}
 
-            {metricsList.map((d, idx) => {
+            {metricsList.map((d) => {
               const cx = xPos(d.m.total_cost_usd);
               const cy = yPos(d.m.mean_score);
-              // Deterministic non-overlapping placement per arm
               let anchor: "start" | "middle" | "end" = "start";
-              let tx = cx + 10;
-              let ty = cy - 14;
+              let tx = cx + 12;
+              let ty = cy - 12;
               if (d.key === "direct_answer") {
                 anchor = "start";
                 tx = cx + 12;
-                ty = cy + 26;
+                ty = cy + 28;
               } else if (d.key === "checkable_harness") {
                 anchor = "start";
                 tx = cx + 14;
-                ty = cy + 16;
+                ty = Math.max(cy + 16, padT + 34);
               } else if (d.key === "blind_retry") {
                 anchor = "end";
-                tx = Math.min(w - padR - 4, cx);
-                ty = cy + 28;
+                tx = Math.min(w - padR - 4, cx - 10);
+                ty = cy + 20;
               }
-              void idx;
+              const isActive = inspectedArm === d.key;
+              const isPinned = pinnedArm === d.key;
               return (
-                <g key={d.key}>
-                  <line x1={cx} y1={cy} x2={tx} y2={ty + (ty < cy ? 4 : -8)} stroke={d.color} strokeOpacity={0.4} strokeWidth={1} />
-                  <circle cx={cx} cy={cy} r={7.5} fill={d.color} stroke="#ffffff" strokeWidth={2} />
+                <g
+                  key={d.key}
+                  role="button"
+                  tabIndex={0}
+                  aria-pressed={isPinned}
+                  aria-label={`${d.short}: score ${d.m.mean_score.toFixed(3)}, cost $${d.m.total_cost_usd.toFixed(4)}, ${d.m.total_calls} calls`}
+                  style={{ cursor: "pointer" }}
+                  onMouseEnter={() => setHoveredArm(d.key)}
+                  onMouseLeave={() => setHoveredArm((cur) => (cur === d.key ? null : cur))}
+                  onFocus={() => setHoveredArm(d.key)}
+                  onBlur={() => setHoveredArm((cur) => (cur === d.key ? null : cur))}
+                  onClick={() => setPinnedArm((cur) => (cur === d.key ? null : d.key))}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setPinnedArm((cur) => (cur === d.key ? null : d.key));
+                    }
+                  }}
+                >
+                  <line x1={cx} y1={cy} x2={tx} y2={ty + (ty < cy ? 4 : -8)} stroke={d.color} strokeOpacity={0.45} strokeWidth={1.1} />
+                  <circle cx={cx} cy={cy} r={isActive ? 9.5 : 7.5} fill={d.color} stroke="#ffffff" strokeWidth={2.2} />
                   <text
                     x={tx}
                     y={ty}
@@ -178,6 +218,9 @@ export const ScoreCostChart: React.FC<Props> = ({ report }) => {
                     fontSize={11}
                     fontWeight={700}
                     fill={d.key === "checkable_harness" ? "#0b57d0" : "#0f172a"}
+                    stroke="#ffffff"
+                    strokeWidth={4}
+                    paintOrder="stroke"
                     className="tabular"
                   >
                     {d.short} {d.m.mean_score.toFixed(3)} (${d.m.total_cost_usd.toFixed(4)})
@@ -187,7 +230,9 @@ export const ScoreCostChart: React.FC<Props> = ({ report }) => {
             })}
 
             <text x={w / 2} y={h - 6} textAnchor="middle" fontSize={10.5} fill="#526071">
-              Total Suite API Cost (USD, {report.paired_tasks.length} tasks)
+              {inspectedArm && report.arms[inspectedArm]
+                ? `${inspectedArm}: ${report.arms[inspectedArm].solved_count}/${report.arms[inspectedArm].tasks_total} solved · ${report.arms[inspectedArm].total_calls} calls · ${report.arms[inspectedArm].total_tokens.toLocaleString()} tokens`
+                : `Total Suite API Cost (USD, ${report.paired_tasks.length} tasks) — hover, focus, or click to pin details`}
             </text>
           </svg>
         </div>
@@ -198,13 +243,42 @@ export const ScoreCostChart: React.FC<Props> = ({ report }) => {
         <div className="panel-header">
           <div>
             <h3 className="panel-title">Harness Lift by Engineering Discipline</h3>
-            <p className="panel-subtitle">Mean PLE score from Blind Retry / Direct to Checkable Harness</p>
+            <p className="panel-subtitle">
+              {disciplineView === "score"
+                ? "Mean PLE score from Blind Retry / Direct to Checkable Harness"
+                : "Hard-gate pass rate (G=1) across Structural, Civil, Electrical, Mechanical"}
+            </p>
           </div>
-          <span className="badge badge-neutral">4 Disciplines</span>
+          <div className="filter-bar">
+            <button
+              type="button"
+              aria-pressed={disciplineView === "score"}
+              className={`chip ${disciplineView === "score" ? "active" : ""}`}
+              onClick={() => setDisciplineView("score")}
+            >
+              Score s
+            </button>
+            <button
+              type="button"
+              aria-pressed={disciplineView === "solved"}
+              className={`chip ${disciplineView === "solved" ? "active" : ""}`}
+              onClick={() => setDisciplineView("solved")}
+            >
+              Solve Rate
+            </button>
+          </div>
         </div>
         <div className="panel-body">
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             {domainBars.map((d) => {
+              if (d.count === 0) {
+                return (
+                  <div key={d.domain} style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "#526071" }}>
+                    <span style={{ fontWeight: 600, textTransform: "capitalize" }}>{d.domain}</span>
+                    <span>No tasks in report</span>
+                  </div>
+                );
+              }
               const minVal = Math.min(d.direct, d.blind, d.harness);
               const maxVal = Math.max(d.direct, d.blind, d.harness);
               const lift = d.harness - d.blind;
@@ -212,11 +286,11 @@ export const ScoreCostChart: React.FC<Props> = ({ report }) => {
                 <div key={d.domain}>
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 5 }}>
                     <span style={{ fontWeight: 600, textTransform: "capitalize" }}>
-                      {d.domain} ({d.count} tasks)
+                      {d.domain} ({d.harnessSolved}/{d.count} solved)
                     </span>
                     <span className="tabular" style={{ color: lift >= 0 ? "#137333" : "#c5221f", fontWeight: 600 }}>
                       {lift >= 0 ? "+" : ""}
-                      {lift.toFixed(3)} vs Blind
+                      {disciplineView === "score" ? lift.toFixed(3) : `${(lift * 100).toFixed(1)} pp`} vs Blind
                     </span>
                   </div>
                   <div
@@ -280,9 +354,11 @@ export const ScoreCostChart: React.FC<Props> = ({ report }) => {
                     />
                   </div>
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "#526071", marginTop: 3 }} className="tabular">
-                    <span>Direct {d.direct.toFixed(3)}</span>
-                    <span>Blind {d.blind.toFixed(3)}</span>
-                    <span style={{ color: "#0b57d0", fontWeight: 600 }}>Harness {d.harness.toFixed(3)}</span>
+                    <span>Direct {disciplineView === "score" ? d.direct.toFixed(3) : `${(d.direct * 100).toFixed(0)}%`}</span>
+                    <span>Blind {disciplineView === "score" ? d.blind.toFixed(3) : `${(d.blind * 100).toFixed(0)}%`}</span>
+                    <span style={{ color: "#0b57d0", fontWeight: 600 }}>
+                      Harness {disciplineView === "score" ? d.harness.toFixed(3) : `${(d.harness * 100).toFixed(0)}%`}
+                    </span>
                   </div>
                 </div>
               );

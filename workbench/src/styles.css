@@ -172,6 +172,7 @@ body {
 .chip:focus-visible,
 .btn:focus-visible,
 .select-pill:focus-visible,
+.textarea-well:focus-visible,
 tr.clickable-row:focus-visible {
   outline: 2px solid var(--accent-primary);
   outline-offset: 2px;

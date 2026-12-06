@@ -350,3 +350,343 @@ def test_mixed_unit_equilibrium_empty_law_and_resolver_edge_cases():
     fa_tamp = CandidateDraft(design_variables={"L": 10.0, "L_unit": "ft"}, final_answer={"L": {"value": 5.0, "unit": "ft"}})
     rep_fa_tamp = verify_candidate(fa_tamp, preds, ti_given)
     assert rep_fa_tamp.hard_gate_G == 0 and any(f.predicate_id == "IMMUTABLE_GIVEN_L" for f in rep_fa_tamp.findings)
+
+
+def test_coupled_sensitivity_and_aabb_escape_hints_in_conflict_certificate():
+    # 1. Task-agnostic coupled sensitivity hint (e.g. y = 320 / x with y <= 0.4 -> x >= 800)
+    preds = [
+        ConstraintPredicate(
+            id="C_MAX_Y",
+            source_span="prompt",
+            quantity="y_val",
+            unit="in",
+            operator="<=",
+            target_value=0.4,
+            tolerance=0.005,
+        )
+    ]
+    ti = {
+        "conservation_laws": [
+            {
+                "id": "LAW_Y",
+                "kind": "expression_equality",
+                "lhs": "y_val",
+                "rhs": "320.0 / x_stiff",
+                "unit": "in",
+                "rel_tol": 0.02,
+            }
+        ]
+    }
+    bad_draft = CandidateDraft(design_variables={"x_stiff": 100.0, "y_val": 0.4})
+    rep = verify_candidate(bad_draft, preds, ti)
+    assert not rep.all_hard_passed
+    cert = build_conflict_certificate(1, rep, task_inputs=ti, predicates=preds, draft=bad_draft)
+    assert "Coupled sensitivity [LAW_Y -> C_MAX_Y]" in cert.repair_instruction
+    assert "increase `x_stiff`" in cert.repair_instruction
+    assert "804" in cert.repair_instruction
+
+    # 2. Task-agnostic 3D AABB escape interval guidance
+    clash_pred = ConstraintPredicate(
+        id="C_CLASH",
+        source_span="corridor",
+        law_category="clash",
+        quantity="routing_boxes",
+        unit="m",
+        operator="no_clash",
+        target_value={"clearance_m": 0.15},
+    )
+    clash_ti = {
+        "given": {"corridor_z_min": 2.6, "corridor_z_max": 4.2, "corridor_y_min": 0.0, "corridor_y_max": 4.0},
+        "obstacles": [
+            {"id": "obs_span", "x0": 0.0, "y0": 0.0, "z0": 2.85, "x1": 10.0, "y1": 4.0, "z1": 3.05}
+        ],
+    }
+    bad_route = CandidateDraft(
+        routing_boxes=[
+            {"id": "pipe_1", "system": "chw", "x0": 0.0, "y0": 0.5, "z0": 2.8, "x1": 10.0, "y1": 1.0, "z1": 3.3}
+        ]
+    )
+    rep_clash = verify_candidate(bad_route, [clash_pred], clash_ti)
+    assert not rep_clash.all_hard_passed
+    cert_clash = build_conflict_certificate(
+        1, rep_clash, task_inputs=clash_ti, predicates=[clash_pred], draft=bad_route
+    )
+    assert "3D AABB Single-Axis Placement Hints" in cert_clash.repair_instruction
+    assert "z0 >= 3.20" in cert_clash.repair_instruction
+
+    # 3. Exact decimal IEEE-754 boundary AABB clearance (3.50 - 3.35 == 0.15m) MUST PASS cleanly
+    exact_clear = CandidateDraft(
+        routing_boxes=[
+            {"id": "pipe_1", "system": "chw", "x0": 0.0, "y0": 0.5, "z0": 3.10, "x1": 10.0, "y1": 1.0, "z1": 3.35}
+        ]
+    )
+    girder_obs = {"obstacles": [{"id": "girder_1", "x0": 0.0, "y0": 0.4, "z0": 3.50, "x1": 10.0, "y1": 1.2, "z1": 4.20}]}
+    rep_exact = verify_candidate(exact_clear, [clash_pred], girder_obs)
+    assert rep_exact.all_hard_passed and rep_exact.findings[0].signed_margin == 0.0
+
+
+def test_directory_deliverable_predicate_matching():
+    pred = ConstraintPredicate(
+        id="DELIV_1",
+        source_span="deliverables[0]",
+        law_category="deliverable",
+        quantity="deliverable:/app/output/",
+        unit="",
+        operator="present",
+        target_value="/app/output/",
+    )
+    ok_draft = CandidateDraft(deliverables_written=["/app/output/report.md"])
+    miss_draft = CandidateDraft(deliverables_written=["/app/other/report.md"])
+    assert verify_candidate(ok_draft, [pred]).all_hard_passed
+    assert not verify_candidate(miss_draft, [pred]).all_hard_passed
+
+
+def test_verifier_round2_ast_additive_units_strict_ineq_and_negative_sensitivity():
+    from ple_checkable.verifier import _is_pure_additive_expr, _solve_monotonic_bound
+
+    # 1. Pure additive AST detector catches parenthesized sums and skips multiplicative expressions
+    assert _is_pure_additive_expr("(a + b) - c") is True
+    assert _is_pure_additive_expr("a * b + c") is False
+
+    # Mixed-unit operand inside parenthesized expression_equality must fail dimensional check
+    mixed_law_inputs = {
+        "given": {"F_ext": {"value": 10.0, "unit": "kN"}},
+        "conservation_laws": [
+            {
+                "id": "LAW_ADD",
+                "kind": "expression_equality",
+                "lhs": "F_total",
+                "rhs": "(F_ext + F_dead)",
+                "unit": "kN",
+                "rel_tol": 0.02,
+            }
+        ],
+    }
+    # Compatible SI prefix conversion (5000 N -> 5 kN) inside parenthesized sum must PASS
+    ok_mixed_draft = CandidateDraft(
+        claims=[
+            QuantityClaim(step_id="S1", variable="F_dead", value=5000.0, unit="N"),
+            QuantityClaim(step_id="S2", variable="F_total", value=15.0, unit="kN"),
+        ]
+    )
+    assert verify_candidate(ok_mixed_draft, [], mixed_law_inputs).all_hard_passed
+
+    # Dimensional mismatch ('m' vs 'kN') inside parenthesized additive law MUST fail closed
+    bad_dim_draft = CandidateDraft(
+        claims=[
+            QuantityClaim(step_id="S1", variable="F_dead", value=5.0, unit="m"),
+            QuantityClaim(step_id="S2", variable="F_total", value=15.0, unit="kN"),
+        ]
+    )
+    rep_mixed = verify_candidate(bad_dim_draft, [], mixed_law_inputs)
+    assert not rep_mixed.all_hard_passed
+    assert rep_mixed.findings[0].law_category == "dimensional"
+
+    # 2. Malformed runtime formulas (% 0 and wrong arity) yield UNKNOWN without unhandled exceptions
+    bad_preds = [
+        ConstraintPredicate(
+            id="P_MOD0", source_span="s1", law_category="code_limit", quantity="x", unit="", operator="==", target_value="10 % 0"
+        ),
+        ConstraintPredicate(
+            id="P_ARITY", source_span="s2", law_category="code_limit", quantity="x", unit="", operator="==", target_value="sin(1, 2)"
+        ),
+    ]
+    rep_err = verify_candidate(CandidateDraft(design_variables={"x": 1.0}), bad_preds, {})
+    assert not rep_err.all_hard_passed
+    assert rep_err.unknown_count == 2
+
+    # 3. Strict < and > at exact equality fail with nonzero normalized_residual >= 1e-4
+    strict_preds = [
+        ConstraintPredicate(
+            id="P_LT", source_span="s1", law_category="boundary", quantity="v1", unit="", operator="<", target_value=10.0
+        ),
+        ConstraintPredicate(
+            id="P_GT", source_span="s2", law_category="boundary", quantity="v2", unit="", operator=">", target_value=0.0
+        ),
+    ]
+    rep_strict = verify_candidate(CandidateDraft(design_variables={"v1": 10.0, "v2": 0.0}), strict_preds, {})
+    assert not rep_strict.all_hard_passed
+    assert all(f.normalized_residual >= 1e-4 for f in rep_strict.conflicts)
+
+    # 4. Negative cur sensitivity probe finds correct sign and bracket without sign inversion
+    move_dir, thresh = _solve_monotonic_bound("-2 * x", "x", {"x": -10.0}, "<=", 5.0)
+    assert move_dir == "increase"
+    assert thresh is not None and abs(thresh - (-2.5)) < 1e-3
+
+
+def test_verifier_round3_additive_pred_units_cross_repr_contradiction_and_bad_clearance():
+    # 1. Additive law `F = X` in kip MUST reject X resolved via pred_units as 1 ft (never 1 == 1 false PASS!)
+    preds = [
+        ConstraintPredicate(id="P_F", source_span="s1", law_category="boundary", quantity="F", unit="kip", operator=">=", target_value=0.5),
+        ConstraintPredicate(id="P_X", source_span="s2", law_category="boundary", quantity="X", unit="ft", operator=">=", target_value=0.5),
+    ]
+    ti = {
+        "conservation_laws": [
+            {"id": "LAW_FX", "kind": "expression_equality", "lhs": "F", "rhs": "X", "unit": "kip", "rel_tol": 0.02}
+        ]
+    }
+    bad_dim_draft = CandidateDraft(design_variables={"F": 1.0, "X": 1.0})
+    rep_bad = verify_candidate(bad_dim_draft, preds, ti)
+    assert not rep_bad.all_hard_passed
+    assert any(f.predicate_id == "LAW_FX" and f.law_category == "dimensional" for f in rep_bad.conflicts)
+
+    # Compatible equivalent scale (`X = 1000 lbf` vs `F = 1 kip`) passes additive equality!
+    preds_lbf = [
+        ConstraintPredicate(id="P_F", source_span="s1", law_category="boundary", quantity="F", unit="kip", operator=">=", target_value=0.5),
+        ConstraintPredicate(id="P_X", source_span="s2", law_category="boundary", quantity="X", unit="lbf", operator=">=", target_value=500.0),
+    ]
+    ok_scale_draft = CandidateDraft(design_variables={"F": 1.0, "X": 1000.0})
+    assert verify_candidate(ok_scale_draft, preds_lbf, ti).all_hard_passed
+
+    # 2. Cross-representation contradiction (`design_variables` says x=10, `final_answer` says x=99) fails closed!
+    p_x = [ConstraintPredicate(id="P_X", source_span="s1", law_category="boundary", quantity="x", unit="m", operator="<=", target_value=20.0)]
+    contradictory = CandidateDraft(design_variables={"x": 10.0}, final_answer={"x": 99.0})
+    rep_con = verify_candidate(contradictory, p_x, {})
+    assert not rep_con.all_hard_passed
+    assert rep_con.hard_gate_G == 0
+    assert any(f.predicate_id == "CONSISTENCY_x" for f in rep_con.conflicts)
+
+    # Consistent unit-converted representations (`claims`: 10 kN, `final_answer`: 10000 N) PASS!
+    consistent_draft = CandidateDraft(
+        claims=[QuantityClaim(step_id="S1", variable="x", value=10.0, unit="kN")],
+        final_answer={"x": {"value": 10000.0, "unit": "N"}},
+    )
+    p_kn = [ConstraintPredicate(id="P_X", source_span="s1", law_category="boundary", quantity="x", unit="kN", operator="<=", target_value=20.0)]
+    assert verify_candidate(consistent_draft, p_kn, {}).all_hard_passed
+
+    # 3. Non-finite / negative AABB clearance_m fails closed (UNKNOWN), never passing trivially
+    bad_clash_pred = ConstraintPredicate(
+        id="C_CLASH", source_span="s", law_category="clash", quantity="routing_boxes", unit="m", operator="no_clash", target_value={"clearance_m": float("nan")}
+    )
+    rep_nan = verify_candidate(
+        CandidateDraft(routing_boxes=[{"id": "b1", "x0": 0, "y0": 0, "z0": 0, "x1": 1, "y1": 1, "z1": 1}]),
+        [bad_clash_pred],
+        {},
+    )
+    assert not rep_nan.all_hard_passed
+    assert rep_nan.unknown_count == 1
+
+    # 4. Syntax-invariant additive zero: `F = X + 0` MUST enforce identical dimensional check as `F = X`
+    ti_add0 = {
+        "conservation_laws": [
+            {"id": "LAW_FX0", "kind": "expression_equality", "lhs": "F", "rhs": "X + 0", "unit": "kip", "rel_tol": 0.02}
+        ]
+    }
+    rep_add0 = verify_candidate(bad_dim_draft, preds, ti_add0)
+    assert not rep_add0.all_hard_passed
+    assert any(f.predicate_id == "LAW_FX0" and f.law_category == "dimensional" for f in rep_add0.conflicts)
+
+    # 5. Duplicate contradicting claims & non-finite sample values MUST fail closed via CONSISTENCY_*
+    dup_claims = CandidateDraft(
+        claims=[
+            QuantityClaim(step_id="S1", variable="x", value=99.0, unit="m"),
+            QuantityClaim(step_id="S2", variable="x", value=10.0, unit="m"),
+        ]
+    )
+    rep_dup = verify_candidate(dup_claims, p_x, {})
+    assert not rep_dup.all_hard_passed and any(f.predicate_id == "CONSISTENCY_x" for f in rep_dup.conflicts)
+
+    nan_draft = CandidateDraft(
+        claims=[QuantityClaim(step_id="S1", variable="x", value=10.0, unit="m")],
+        design_variables={"x": float("nan")},
+    )
+    rep_nan_val = verify_candidate(nan_draft, p_x, {})
+    assert not rep_nan_val.all_hard_passed and any(f.predicate_id == "CONSISTENCY_x" for f in rep_nan_val.conflicts)
+
+
+def test_verifier_round4_origin_ledger_scaled_unity_kwargs_and_all_channel_bounds():
+    # 1. Task predicate starting with CONSISTENCY_/IMMUTABLE_GIVEN_ stays in hard ledger & gates G=0
+    prefixed_pred = ConstraintPredicate(
+        id="CONSISTENCY_CUSTOM_TASK_CHECK",
+        source_span="s1",
+        law_category="boundary",
+        quantity="z",
+        unit="m",
+        operator="<=",
+        target_value=5.0,
+    )
+    rep_pref = verify_candidate(CandidateDraft(design_variables={"z": 9.0}), [prefixed_pred], {})
+    assert not rep_pref.all_hard_passed and rep_pref.hard_gate_G == 0 and rep_pref.hard_total == 1
+
+    # 2. `F = 1 * X` enforces common-unit conversion just like `F = X`
+    preds = [
+        ConstraintPredicate(id="P_F", source_span="s1", law_category="boundary", quantity="F", unit="kip", operator=">=", target_value=0.5),
+        ConstraintPredicate(id="P_X", source_span="s2", law_category="boundary", quantity="X", unit="ft", operator=">=", target_value=0.5),
+    ]
+    ti_mul1 = {"conservation_laws": [{"id": "LAW_1X", "kind": "expression_equality", "lhs": "F", "rhs": "1 * X", "unit": "kip"}]}
+    rep_mul1 = verify_candidate(CandidateDraft(design_variables={"F": 1.0, "X": 1.0}), preds, ti_mul1)
+    assert not rep_mul1.all_hard_passed and rep_mul1.findings[-1].law_category == "dimensional" or any(
+        f.law_category == "dimensional" for f in rep_mul1.conflicts
+    )
+
+    # 3. Keyword args in formula call fail closed
+    kw_pred = ConstraintPredicate(
+        id="P_KW", source_span="s", law_category="code_limit", quantity="x", unit="", operator="==", target_value="abs(-1, foo=2)"
+    )
+    rep_kw = verify_candidate(CandidateDraft(design_variables={"x": 1.0}), [kw_pred], {})
+    assert not rep_kw.all_hard_passed and rep_kw.unknown_count == 1
+
+    # 4. Cross-channel boundary violation: 99.9 in design_variables vs 100.1 in final_answer cannot pass `< 100`
+    p_lt100 = ConstraintPredicate(
+        id="P_LT100", source_span="s1", law_category="boundary", quantity="v", unit="kN", operator="<", target_value=100.0
+    )
+    split_draft = CandidateDraft(design_variables={"v": 99.9}, final_answer={"v": {"value": 100.1, "unit": "kN"}})
+    rep_split = verify_candidate(split_draft, [p_lt100], {})
+    assert not rep_split.all_hard_passed and rep_split.hard_gate_G == 0
+
+    # 5. Compound static_equilibrium product dimensions: F (kip) * d_sec (s) != kip*ft!
+    ti_eq_dim = {
+        "conservation_laws": [
+            {
+                "id": "LAW_EQ_MOMENT",
+                "kind": "static_equilibrium",
+                "terms": ["M_react", "-F_kip * arm_wrong"],
+                "unit": "kip*ft",
+                "operand_units": {"M_react": "kip*ft", "F_kip": "kip", "arm_wrong": "s"},
+            }
+        ]
+    }
+    rep_eq_dim = verify_candidate(
+        CandidateDraft(design_variables={"M_react": 10.0, "F_kip": 2.0, "arm_wrong": 5.0}),
+        [],
+        ti_eq_dim,
+    )
+    assert not rep_eq_dim.all_hard_passed and rep_eq_dim.findings[0].law_category == "dimensional"
+
+    # Compound magnitude scaling: 1 kip * 12 in = 1 kip*ft, NOT 12 kip*ft!
+    ti_eq_mag = {
+        "conservation_laws": [
+            {
+                "id": "LAW_EQ_IN_FT",
+                "kind": "static_equilibrium",
+                "terms": ["M_react", "-F_kip * arm_in"],
+                "unit": "kip*ft",
+                "operand_units": {"M_react": "kip*ft", "F_kip": "kip", "arm_in": "in"},
+            }
+        ]
+    }
+    assert not verify_candidate(
+        CandidateDraft(design_variables={"M_react": 12.0, "F_kip": 1.0, "arm_in": 12.0}), [], ti_eq_mag
+    ).all_hard_passed
+    assert verify_candidate(
+        CandidateDraft(design_variables={"M_react": 1.0, "F_kip": 1.0, "arm_in": 12.0}), [], ti_eq_mag
+    ).all_hard_passed
+
+    # Scalar multiplier inside compound product (`2 * F_kip * arm_in` = 2 kip*ft, NOT 24 kip*ft)
+    ti_eq_scaled_coeff = {
+        "conservation_laws": [
+            {
+                "id": "LAW_EQ_2FL",
+                "kind": "static_equilibrium",
+                "terms": ["M_react", "-2 * F_kip * arm_in"],
+                "unit": "kip*ft",
+                "operand_units": {"M_react": "kip*ft", "F_kip": "kip", "arm_in": "in"},
+            }
+        ]
+    }
+    assert not verify_candidate(
+        CandidateDraft(design_variables={"M_react": 24.0, "F_kip": 1.0, "arm_in": 12.0}), [], ti_eq_scaled_coeff
+    ).all_hard_passed
+    assert verify_candidate(
+        CandidateDraft(design_variables={"M_react": 2.0, "F_kip": 1.0, "arm_in": 12.0}), [], ti_eq_scaled_coeff
+    ).all_hard_passed

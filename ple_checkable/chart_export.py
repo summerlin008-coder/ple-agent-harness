@@ -13,8 +13,8 @@ def render_architecture_svg() -> str:
   <rect width="1120" height="420" fill="#F7F8FA"/>
   <rect x="20" y="18" width="1080" height="384" rx="10" fill="#FFFFFF" stroke="#DCE2EA" stroke-width="1.5"/>
 
-  <text x="44" y="52" font-size="18" font-weight="700" fill="#0F172A">Figure 1. Checkable PLE Agent Harness — Verification-and-Repair Loop Architecture</text>
-  <text x="44" y="74" font-size="12.5" fill="#526071">Task-agnostic extraction, deterministic physical &amp; dimensional verification, and transactional non-regression patching inside serve/taskbridge containers</text>
+  <text x="44" y="52" font-size="18" font-weight="700" fill="#0F172A">Figure 1. Checkable PLE Agent Harness (V6) — Verification &amp; Repair Architecture</text>
+  <text x="44" y="74" font-size="12.5" fill="#526071">Task-agnostic extraction, deterministic physical/dimensional/AABB verification, coupled AST sensitivity, and atomic rollback</text>
 
   <!-- Official Protocol Box -->
   <rect x="44" y="102" width="190" height="190" rx="8" fill="#EFF2F6" stroke="#94A3B8" stroke-width="1.2"/>
@@ -56,8 +56,8 @@ def render_architecture_svg() -> str:
   <text x="549" y="172" font-size="11" fill="#526071">• [M, L, T, I, Theta] dimensional check</text>
   <text x="549" y="190" font-size="11" fill="#526071">• Safe AST formula re-evaluation</text>
   <text x="549" y="208" font-size="11" fill="#526071">• Statics, mass, energy, 3-ph power</text>
-  <text x="549" y="226" font-size="11" fill="#526071">• 3D AABB clearance &amp; clash check</text>
-  <text x="549" y="244" font-size="11" fill="#526071">• Signed margins + scale-slip hints</text>
+  <text x="549" y="226" font-size="11" fill="#526071">• 3D AABB clash + escape intervals</text>
+  <text x="549" y="244" font-size="11" fill="#526071">• Coupled AST sensitivity + scale hints</text>
   <text x="549" y="266" font-size="11" font-weight="600" fill="#B06000">Missing var -&gt; UNKNOWN (never PASS)</text>
 
   <!-- Arrow 3 -->
@@ -126,19 +126,28 @@ def render_score_vs_cost_svg(report: dict[str, Any]) -> str:
         )
 
     pts = " ".join(f"{xp(m['total_cost_usd']):.1f},{yp(m['mean_score']):.1f}" for _, m, _ in rows)
+    by_lbl = {lbl: (xp(m["total_cost_usd"]), yp(m["mean_score"])) for lbl, m, _ in rows}
+    check_xy = next((xy for k, xy in by_lbl.items() if "Checkable" in k), (0.0, float(pad_t)))
+    direct_xy = next((xy for k, xy in by_lbl.items() if "Direct" in k), (0.0, float(pad_t + ph * 0.5)))
+    ty_check = max(check_xy[1] + 18.0, float(pad_t) + 38.0)
+    ty_direct = max(direct_xy[1] + 34.0, ty_check + 66.0)
+
     markers = []
     for lbl, m, col in rows:
         cx, cy = xp(m["total_cost_usd"]), yp(m["mean_score"])
         if "Checkable" in lbl:
-            anchor, tx, ty = "start", cx + 16, cy + 20
+            anchor, tx, ty = "start", cx + 16.0, ty_check
         elif "Direct" in lbl:
-            anchor, tx, ty = "start", cx + 12, cy + 28
+            anchor, tx, ty = "start", cx + 14.0, ty_direct
         else:
-            anchor, tx, ty = "end", cx - 10, cy + 48
+            anchor = "end"
+            tx = cx - 14.0
+            ty = max(ty_check + 34.0, min(ty_direct - 34.0, cy - 12.0))
         markers.append(
             f'<line x1="{cx:.1f}" y1="{cy:.1f}" x2="{tx:.1f}" y2="{ty - 4 if ty > cy else ty + 4:.1f}" stroke="{col}" stroke-opacity="0.45" stroke-width="1.2"/>'
             f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="9" fill="{col}" stroke="#FFFFFF" stroke-width="2.5"/>'
-            f'<text x="{tx:.1f}" y="{ty:.1f}" text-anchor="{anchor}" font-size="12" font-weight="700" fill="{col if "Checkable" in lbl else "#0F172A"}">'
+            f'<text x="{tx:.1f}" y="{ty:.1f}" text-anchor="{anchor}" font-size="12" font-weight="700" '
+            f'fill="{col if "Checkable" in lbl else "#0F172A"}" stroke="#FFFFFF" stroke-width="4" paint-order="stroke">'
             f'{html.escape(lbl)}: score={m["mean_score"]:.4f} (${m["total_cost_usd"]:.4f}, {m["total_calls"]} calls)</text>'
         )
 
@@ -149,9 +158,9 @@ def render_score_vs_cost_svg(report: dict[str, Any]) -> str:
   <rect width="{w}" height="{h}" fill="#F7F8FA"/>
   <rect x="16" y="14" width="{w - 32}" height="{h - 28}" rx="10" fill="#FFFFFF" stroke="#DCE2EA" stroke-width="1.5"/>
   <text x="40" y="44" font-size="17" font-weight="700" fill="#0F172A">Figure 2. Paired Score vs. Cost Frontier ({model}, n={n_tasks} local tasks)</text>
-  <text x="40" y="64" font-size="12" fill="#526071">Provenance: {prov} | Checker v{html.escape(str(report.get("checker_version", "0.5.0")))} | Official Dev Set: 0/29 (Gated HTTP 401)</text>
+  <text x="40" y="64" font-size="12" fill="#526071">Provenance: {prov} | Checker v{html.escape(str(report.get("checker_version", "0.7.0")))} | Official Dev Set: 0/29 (Gated HTTP 401)</text>
   <rect x="{pad_l}" y="{pad_t}" width="{pw * 0.62:.1f}" height="{ph * 0.45:.1f}" fill="#E6F4EA" fill-opacity="0.45"/>
-  <text x="{pad_l + 10:.1f}" y="{pad_t + 16}" text-anchor="start" font-size="10.5" font-weight="700" fill="#137333">EFFICIENT FRONTIER (HIGH SCORE / LOWER COST)</text>
+  <text x="{pad_l + pw * 0.62 - 10:.1f}" y="{pad_t + 18:.1f}" text-anchor="end" font-size="10.5" font-weight="700" fill="#137333">HIGH ACCURACY / LOW COST ZONE</text>
   {''.join(grid_lines)}
   {''.join(x_ticks)}
   <line x1="{pad_l}" y1="{pad_t}" x2="{pad_l}" y2="{h - pad_b}" stroke="#94A3B8" stroke-width="1.2"/>

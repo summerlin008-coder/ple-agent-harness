@@ -29,26 +29,42 @@ export const App: React.FC = () => {
     setLoading(true);
     setFetchError(null);
     try {
-      const [ablRes, refRes, dsRes] = await Promise.all([
+      const [ablSettled, refSettled, dsSettled] = await Promise.allSettled([
         fetch("/api/ablation"),
         fetch("/api/official-ref"),
         fetch("/api/dataset-status"),
       ]);
+      if (ablSettled.status !== "fulfilled") {
+        throw new Error(`Unable to fetch /api/ablation: ${String(ablSettled.reason)}`);
+      }
+      const ablRes = ablSettled.value;
       if (!ablRes.ok) throw new Error(`/api/ablation HTTP ${ablRes.status}`);
       const ablData = await ablRes.json();
       const loadedReports: Record<string, EvaluationReport> = ablData.reports || {};
       setReports(loadedReports);
       const keys = Object.keys(loadedReports);
-      const preferred =
-        keys.find((k) => k.includes("live")) || keys[0] || "";
+      const preferred = keys.find((k) => k.includes("live")) || keys[0] || "";
       setActiveReportKey(preferred);
       const firstReport = preferred ? loadedReports[preferred] : undefined;
       if (firstReport?.paired_tasks?.length) {
         setSelectedTaskId(firstReport.paired_tasks[0].task_id);
       }
       setSuiteTasks(ablData.suite?.tasks || []);
-      if (refRes.ok) setOfficialRef(await refRes.json());
-      if (dsRes.ok) setDatasetStatus(await dsRes.json());
+
+      if (refSettled.status === "fulfilled" && refSettled.value.ok) {
+        try {
+          setOfficialRef(await refSettled.value.json());
+        } catch {
+          setOfficialRef(null);
+        }
+      }
+      if (dsSettled.status === "fulfilled" && dsSettled.value.ok) {
+        try {
+          setDatasetStatus(await dsSettled.value.json());
+        } catch {
+          setDatasetStatus(null);
+        }
+      }
     } catch (err) {
       setFetchError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -70,11 +86,11 @@ export const App: React.FC = () => {
 
   const selectedTask: PairedTaskComparison | undefined = useMemo(() => {
     if (!activeReport) return undefined;
-    return (
-      activeReport.paired_tasks.find((t) => t.task_id === selectedTaskId) ||
-      activeReport.paired_tasks[0]
-    );
-  }, [activeReport, selectedTaskId]);
+    if (tab === "ablation") {
+      return filteredTasks.find((t) => t.task_id === selectedTaskId) || filteredTasks[0];
+    }
+    return activeReport.paired_tasks.find((t) => t.task_id === selectedTaskId) || activeReport.paired_tasks[0];
+  }, [activeReport, filteredTasks, selectedTaskId, tab]);
 
   const selectedAttemptMatch = useMemo(() => {
     const atts = selectedTask?.checkable_harness.attempts || [];
@@ -133,6 +149,7 @@ export const App: React.FC = () => {
             <button
               key={id}
               type="button"
+              aria-current={tab === id ? "page" : undefined}
               className={`nav-tab ${tab === id ? "active" : ""}`}
               onClick={() => setTab(id)}
             >
@@ -175,7 +192,7 @@ export const App: React.FC = () => {
 
         {activeReport && (
           <div className="provenance-strip">
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
               <span
                 className={`badge ${
                   activeReport.provenance === "LIVE_MODEL_PAIRED_ABLATION"
@@ -186,18 +203,18 @@ export const App: React.FC = () => {
                 {activeReport.provenance}
               </span>
               <span className="badge badge-neutral">{activeReport.dataset_label}</span>
-              <span style={{ color: "#526071" }}>
-                Model: <strong style={{ color: "#0f172a" }}>{activeReport.model}</strong> | Budget:{" "}
-                <strong className="tabular">{activeReport.call_budget}</strong> calls | Run UTC:{" "}
+              <span style={{ color: "#526071", fontSize: 12 }}>
+                Model: <strong style={{ color: "#0f172a" }}>{activeReport.model}</strong> · Budget:{" "}
+                <strong className="tabular">{activeReport.call_budget}</strong> · Run:{" "}
                 <span className="mono">{activeReport.created_utc}</span>
               </span>
             </div>
-            <span className="badge badge-sim">
-              Official HF Dev Set:{" "}
+            <span className="badge badge-sim badge-compact">
+              HF Dev:{" "}
               {datasetStatus?.official_dev_set_accessible_now
-                ? "Connected (29 Dev Tasks Ready)"
+                ? "Connected (29 Ready)"
                 : datasetStatus?.hf_gated_eval_yaml_http_status === 401
-                ? "Gated HTTP 401 (Requires HF_TOKEN)"
+                ? "Gated 401 (Needs HF_TOKEN)"
                 : datasetStatus
                 ? `Unavailable (${datasetStatus.hf_gated_eval_yaml_http_status ?? "offline"})`
                 : "Probe Unavailable"}
@@ -208,6 +225,19 @@ export const App: React.FC = () => {
         {loading && !activeReport ? (
           <div className="panel">
             <div className="panel-body">Loading paired ablation telemetry...</div>
+          </div>
+        ) : !loading && !activeReport && (tab === "ablation" || tab === "replay") ? (
+          <div className="panel">
+            <div className="panel-body" style={{ color: "#526071", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+              <span>
+                {fetchError
+                  ? `Unable to load paired ablation telemetry (${fetchError}).`
+                  : "No paired ablation reports available under results/. Run .venv/bin/python scripts/run_ablation.py."}
+              </span>
+              <button type="button" className="btn" onClick={() => void loadAll()}>
+                Reload Reports
+              </button>
+            </div>
           </div>
         ) : (
           <div className="workspace-grid">
@@ -269,6 +299,7 @@ export const App: React.FC = () => {
                           <button
                             key={d}
                             type="button"
+                            aria-pressed={domainFilter === d}
                             className={`chip ${domainFilter === d ? "active" : ""}`}
                             onClick={() => setDomainFilter(d)}
                           >
@@ -300,18 +331,31 @@ export const App: React.FC = () => {
                             return (
                               <tr
                                 key={t.task_id}
-                                tabIndex={0}
-                                aria-selected={isSelected}
                                 className={`clickable-row ${isSelected ? "selected-row" : ""}`}
                                 onClick={() => setSelectedTaskId(t.task_id)}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter" || e.key === " ") {
-                                    e.preventDefault();
-                                    setSelectedTaskId(t.task_id);
-                                  }
-                                }}
                               >
-                                <td className="mono">{t.task_id}</td>
+                                <td className="mono">
+                                  <button
+                                    type="button"
+                                    aria-pressed={isSelected}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setSelectedTaskId(t.task_id);
+                                    }}
+                                    style={{
+                                      background: "none",
+                                      border: "none",
+                                      padding: 0,
+                                      font: "inherit",
+                                      color: isSelected ? "#0b57d0" : "inherit",
+                                      fontWeight: isSelected ? 700 : 500,
+                                      cursor: "pointer",
+                                      textAlign: "left",
+                                    }}
+                                  >
+                                    {t.task_id}
+                                  </button>
+                                </td>
                                 <td style={{ textTransform: "capitalize" }}>{t.domain}</td>
                                 <td className="tabular">{t.direct_answer.official_score.toFixed(3)}</td>
                                 <td className="tabular">{t.blind_retry.official_score.toFixed(3)}</td>
@@ -344,7 +388,11 @@ export const App: React.FC = () => {
                                     {t.checkable_harness.final_passed &&
                                       !t.checkable_harness.repaired &&
                                       !lowObjPassed && (
-                                        <span className="badge badge-info">PASS · 1-Shot</span>
+                                        <span className="badge badge-info">
+                                          {t.checkable_harness.calls_used === 1
+                                            ? "PASS · 1-Shot"
+                                            : `PASS · ${t.checkable_harness.calls_used} calls`}
+                                        </span>
                                       )}
                                     {lowObjPassed && (
                                       <span
@@ -375,6 +423,7 @@ export const App: React.FC = () => {
                 <TrajectoryReplay
                   report={activeReport}
                   selectedTask={selectedTask}
+                  suiteTasks={suiteTasks}
                   onSelectTask={setSelectedTaskId}
                 />
               )}
@@ -382,7 +431,12 @@ export const App: React.FC = () => {
               {tab === "verifier" && <VerifierLab suiteTasks={suiteTasks} />}
 
               {tab === "dataset" && (
-                <DatasetStage1View datasetStatus={datasetStatus} officialRef={officialRef} />
+                <DatasetStage1View
+                  datasetStatus={datasetStatus}
+                  officialRef={officialRef}
+                  suiteCount={suiteTasks.length}
+                  hasLoadedReports={Object.keys(reports).length > 0}
+                />
               )}
             </section>
 
@@ -445,9 +499,33 @@ export const App: React.FC = () => {
                               color: "#7c4700",
                             }}
                           >
-                            All hard constraints pass (G=1), but objective O&#39;=0.00 reflects a naive sizing baseline; score reflects s = 0.4p + 0.6G·O&#39;.
+                            All hard constraints pass (G=1), but recorded optimization objective O&#39;={selectedTask.checkable_harness.objective_O_prime.toFixed(2)} reflects a baseline solution; score reflects s = 0.4p + 0.6G·O&#39;.
                           </div>
                         )}
+
+                      {selectedAttempt?.verification && (
+                        <div>
+                          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "#526071", marginBottom: 4 }} className="tabular">
+                            <span>Hard Ledger Pass Ratio</span>
+                            <strong>
+                              {selectedAttempt.verification.hard_passed}/{selectedAttempt.verification.hard_total} hard
+                            </strong>
+                          </div>
+                          <div style={{ height: 6, background: "#eff2f6", borderRadius: 999, overflow: "hidden", border: "1px solid #dce2ea" }}>
+                            <div
+                              style={{
+                                height: "100%",
+                                width: `${
+                                  selectedAttempt.verification.hard_total > 0
+                                    ? (selectedAttempt.verification.hard_passed / selectedAttempt.verification.hard_total) * 100
+                                    : 0
+                                }%`,
+                                background: selectedAttempt.verification.all_hard_passed ? "#137333" : "#0b57d0",
+                              }}
+                            />
+                          </div>
+                        </div>
+                      )}
 
                       <div>
                         <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
@@ -539,7 +617,10 @@ export const App: React.FC = () => {
                       <button
                         type="button"
                         className="btn btn-primary"
-                        onClick={() => setTab("replay")}
+                        onClick={() => {
+                          setSelectedTaskId(selectedTask.task_id);
+                          setTab("replay");
+                        }}
                       >
                         Open Full Attempt Replay
                       </button>
@@ -572,7 +653,10 @@ export const App: React.FC = () => {
                     </div>
                     {activeReport && (
                       <div className="mono" style={{ fontSize: 11, borderTop: "1px solid #dce2ea", paddingTop: 6, marginTop: 2 }}>
-                        Checker v{activeReport.checker_version} · Local suite: {activeReport.paired_tasks.length}/16 · Official evaluated: 0/29
+                        Checker v{activeReport.checker_version} · Local suite: {activeReport.paired_tasks.length}/{suiteTasks.length || 16} · Official evaluated:{" "}
+                        {datasetStatus?.official_dev_eval
+                          ? `${datasetStatus.official_dev_eval.official_dev_tasks_evaluated}/${officialRef.task_count}`
+                          : `unknown/${officialRef.task_count}`}
                       </div>
                     )}
                   </div>

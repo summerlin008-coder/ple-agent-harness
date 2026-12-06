@@ -41,6 +41,24 @@ export interface VerificationReport {
   violated_steps: string[];
 }
 
+export interface RoutingBox {
+  id?: string;
+  system?: string;
+  x0: number;
+  y0: number;
+  z0: number;
+  x1: number;
+  y1: number;
+  z1: number;
+}
+
+export interface CandidateSnapshot {
+  claims?: Array<{ step_id: string; variable: string; value: number | null; unit: string }>;
+  design_variables?: Record<string, unknown>;
+  routing_boxes?: RoutingBox[];
+  deliverables_written?: string[];
+}
+
 export interface AttemptRecord {
   attempt_index: number;
   parent_hash: string | null;
@@ -62,6 +80,7 @@ export interface AttemptRecord {
   latency_sec: number;
   certificate: ConflictCertificate | null;
   verification: VerificationReport | null;
+  candidate?: CandidateSnapshot | null;
 }
 
 export interface ArmTaskOutcome {
@@ -191,7 +210,22 @@ export interface DatasetAccessStatus {
   kaggle_auth_configured: boolean;
   hf_cli_installed: boolean;
   hf_token_configured: boolean;
+  hf_token_source?: string;
   hf_gated_eval_yaml_http_status: number | null;
+  hf_probe_error?: string;
   official_dev_set_accessible_now: boolean;
+  zero_docker_evaluator?: string;
+  kaggle_notebook?: string;
+  model_endpoint?: {
+    model_api: string;
+    model_name: string;
+    provider: string;
+    api_key_configured: boolean;
+  };
+  official_dev_eval?: {
+    gate_status: string;
+    official_dev_tasks_evaluated: number;
+    official_dev_tasks_total: number;
+  } | null;
   human_takeover_command: string;
 }
