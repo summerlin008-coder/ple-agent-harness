@@ -2,9 +2,9 @@
 
 **Checkable Engineering Verification, Coupled Sensitivity Guidance & Staged Rollback for Physical-Engineering Reasoning**
 
-[![Demo Video](demo_assets/ple_agent_harness_thumbnail.png)](https://youtu.be/tJ2by_zWlbk)
+[![Demo Video](demo_assets/ple_agent_harness_thumbnail.png)](https://youtu.be/KSRQ0udcd30)
 
-**YouTube Demo Walkthrough (`v6.0.0`):** https://youtu.be/tJ2by_zWlbk ([Local MP4](demo_assets/ple_agent_harness_demo.mp4))
+**YouTube Demo Walkthrough (`v6.0.0`):** https://youtu.be/KSRQ0udcd30 ([Local MP4](demo_assets/ple_agent_harness_demo.mp4))
 
 ## Honest Scope & Official Dataset Boundary (Verified Fail-Closed)
 - **Official PLE 29-Task Dev Set (`google/physical-engineerings-last-exam`, pinned commit `b3857a3fea39a695e18f845d4a88f29442e96e75`)**: **0 / 29 tasks evaluated (`HTTP 401 Unauthorized`)** on this host because the Hugging Face gated dataset requires user agreement + `HF_TOKEN` (`token_source="missing"`). Running `scripts/eval_official_ple_dev.py --check-only` fails closed with exit code `2` (`FAIL_CLOSED_AUTH_REQUIRED`, `official_mean_reward: null`) and never fabricates official scores. Unattested local `--tasks-dir` runs emit `"provenance": "LOCAL_TASKS_UNATTESTED"` and `official_dev_tasks_evaluated: 0`.
